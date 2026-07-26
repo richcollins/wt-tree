@@ -28,16 +28,25 @@ question can be answered:
 
 ```bash
 PORT="$(wt-tree --alloc-port)"        # in the worktree; prints the port, nothing else
-wt-tree --release-port                # give it back (removing the worktree also does)
+wt-tree --alloc-port --band 8788-9587 # …out of a range other than 10501-11000
+wt-tree --alloc-port --name bridge    # …a second port for the same worktree
+wt-tree --release-port [--name N]     # give it back (removing the worktree also does)
 wt-tree --ports                       # every current reservation
 ```
 
-Reservations live in `~/.local/state/wt-tree/ports.json`, one per `(repo, branch)`:
+Reservations live in `~/.local/state/wt-tree/ports.json`, one per `(repo, branch, name)`:
 sticky, so a worktree always gets the same answer; taken under an exclusive-create lock,
 so simultaneous worktree creations can't land on one slot; and reclaimed automatically
 once the worktree directory is gone. A first request prefers the port the old formula
-would have derived, so a repo adopting the allocator keeps the ports it already uses and
-only moves when one is genuinely taken.
+would have derived — `base + cksum(branch) % span`, which the band fully determines — so
+a repo adopting the allocator keeps the ports it already uses and only moves when one is
+genuinely taken. The band constrains the search, but the taken set is global: a port is a
+machine-wide resource, and two repos' bands may overlap.
+
+`--name` is what lets one worktree hold several ports (triton runs a stack *and* a bridge
+admin UI, in deliberately disjoint bands). The page matches reservations by worktree
+directory rather than by branch, so a repo whose worktrees run on a detached HEAD — and
+which therefore reserves under a stand-in name of its own — still shows its real ports.
 
 It's a CLI call rather than an endpoint on the daemon deliberately — worktrees get
 created when the agent may be down, and that must not fail. The page marks a port

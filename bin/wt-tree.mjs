@@ -39,8 +39,11 @@
 //   wt-tree --adopt <parent>    record this worktree's lineage parent
 //   wt-tree --alloc-port [br]   reserve this worktree's dev-server port and
 //                               print it — user-wide, so no two worktrees in
-//                               any repo can be handed the same one
-//   wt-tree --release-port [br] give that reservation back
+//                               any repo can be handed the same one.
+//                               --band LOW-HIGH to allocate out of a range
+//                               other than 10501-11000, --name N for a second
+//                               (third…) port for the same worktree
+//   wt-tree --release-port [br] give that reservation back (--name N too)
 //   wt-tree --ports             every current reservation
 //   wt-tree --register [path]   add a repo outside the scanned roots
 //   wt-tree --forget [path]     drop a project from the view
@@ -142,7 +145,7 @@ function scanSessionsUncached() {
             || (cur.archived === cand.archived && cand.at > cur.at)) map.set(key, cand)
         }
         put(byDir, j.worktreePath ?? j.cwd)
-        if (j.branch) put(byBranch, `${j.originCwd ?? ''} ${j.branch}`)
+        if (j.branch) put(byBranch, `${j.originCwd ?? ''}\u0000${j.branch}`)
       }
     }
   }
@@ -258,16 +261,16 @@ function navSummaryUncached() {
   const out = []
   for (const p of discoverProjects()) {
     try {
-      const branches = []
-      let n = 0
+      const entries = []
       for (const line of gitIn(p.root)('worktree', 'list', '--porcelain').split('\n')) {
-        if (line.startsWith('worktree ')) n++
-        else if (line.startsWith('branch ')) branches.push(line.slice(7).replace(/^refs\/heads\//, ''))
+        if (line.startsWith('worktree ')) entries.push({ dir: line.slice(9), branch: null })
+        else if (line.startsWith('branch ')) entries.at(-1).branch = line.slice(7).replace(/^refs\/heads\//, '')
       }
-      out.push({ ...p, linked: Math.max(0, n - 1), branches: branches.slice(1), error: null })
+      // Drop the main checkout: its port (if it has one) is not per-worktree.
+      out.push({ ...p, linked: Math.max(0, entries.length - 1), entries: entries.slice(1), error: null })
     } catch (e) {
       // Gone missing, mid-rebase, corrupt — render it, never take the daemon down.
-      out.push({ ...p, linked: 0, branches: [], error: String(e?.message ?? e).split('\n')[0] })
+      out.push({ ...p, linked: 0, entries: [], error: String(e?.message ?? e).split('\n')[0] })
     }
   }
   return out
@@ -283,16 +286,34 @@ const navSummary = memo(navSummaryUncached)
 // it — and identical branch names (main, master, a shared slug) collide every
 // time, not by chance. A repo cannot fix this alone; the allocator below is
 // user-wide, which is the only scope at which the question is answerable.
-const derivedCache = new Map()
-function derivedPort(branch) {
-  if (derivedCache.has(branch)) return derivedCache.get(branch)
-  let port = null
+// Every such formula in the wild is `base + cksum(branch) % span`, so a band
+// determines it completely: darksided's 10501-11000 is span 500, triton's
+// stack band 8788-9587 and bridge band 9591-10390 are span 800 each.
+const DEFAULT_BAND = `${PORT_BASE}-${PORT_BASE + PORT_SPAN - 1}`
+
+function parseBand(s) {
+  const m = /^(\d{2,5})-(\d{2,5})$/.exec(String(s ?? DEFAULT_BAND).trim())
+  if (!m) throw new Error(`bad --band "${s}" — expected LOW-HIGH, e.g. ${DEFAULT_BAND}`)
+  const [base, high] = [Number(m[1]), Number(m[2])]
+  if (high < base) throw new Error(`bad --band "${s}" — high is below low`)
+  return { base, span: high - base + 1, label: `${base}-${high}` }
+}
+
+const cksumCache = new Map()
+function cksumOf(branch) {
+  if (cksumCache.has(branch)) return cksumCache.get(branch)
+  let sum = null
   try {
-    const sum = Number(execFileSync('sh', ['-c', 'printf %s "$0" | cksum', branch], { encoding: 'utf8' }).split(' ')[0])
-    port = PORT_BASE - 1 + (sum % PORT_SPAN) + 1
+    sum = Number(execFileSync('sh', ['-c', 'printf %s "$0" | cksum', branch], { encoding: 'utf8' }).split(' ')[0])
   } catch { /* leave null */ }
-  derivedCache.set(branch, port)
-  return port
+  cksumCache.set(branch, sum)
+  return sum
+}
+
+// What a repo's own formula would have produced for this branch in this band.
+const derivedPort = (branch, band = parseBand()) => {
+  const sum = cksumOf(branch)
+  return sum === null ? null : band.base + (sum % band.span)
 }
 
 // ── the port registry ────────────────────────────────────────────────────────
@@ -341,38 +362,57 @@ function withPortLock(fn) {
 
 // An assignment lives as long as its worktree directory does. Removing the
 // worktree — by hand, by wt:finish, or from this page — returns the port.
+// (repo, branch) as one map key. NUL is the separator because it is the one
+// byte that can appear in neither a path nor a git ref.
+const slotKey = (repo, branch) => `${repo}${String.fromCharCode(0)}${branch}`
+
 const liveAssignment = (a) => !!a.dir && existsSync(a.dir)
 
-// Sticky per (repo, branch): the same worktree always gets the same answer.
-// A first request prefers the port the repo's old formula would have derived,
-// so a repo adopting the allocator keeps the ports it is already using; only
-// when that one is spoken for does it take the next free slot.
-function allocPort(repo, branch, dir) {
+// A worktree may need more than one port (triton runs a stack AND a bridge
+// admin UI, in deliberately disjoint bands), so the key is (repo, branch,
+// name). Records written before names existed are the default one.
+const DEFAULT_NAME = 'server'
+const nameOf = (a) => a.name ?? DEFAULT_NAME
+const sameSlot = (a, repo, branch, name) => a.repo === repo && a.branch === branch && nameOf(a) === name
+
+// Sticky per slot: the same worktree always gets the same answer. A first
+// request prefers the port the repo's own formula would have derived for this
+// band, so a repo adopting the allocator keeps the ports it is already using;
+// only when that one is spoken for does it take the next free slot in the band.
+// The taken set is global, never per-band — a port is a machine-wide resource,
+// and two repos' bands may overlap.
+function allocPort(repo, branch, name, dir, band) {
   return withPortLock(() => {
     const kept = readPorts().filter(liveAssignment)
-    const mine = kept.find((a) => a.repo === repo && a.branch === branch)
-    if (mine) {
+    const at = kept.findIndex((a) => sameSlot(a, repo, branch, name))
+    const mine = at < 0 ? null : kept[at]
+    const inBand = (p) => p >= band.base && p < band.base + band.span
+    // Stickiness is a preference; the caller's band is a constraint. A record
+    // from before a repo moved its band (or from a caller that passed none)
+    // must not hand back a port outside the range being asked for.
+    if (mine && inBand(mine.port)) {
       if (mine.dir !== dir) { mine.dir = dir; writePorts(kept) }
       return mine.port
     }
+    if (mine) kept.splice(at, 1)
     const taken = new Set(kept.map((a) => a.port))
-    const pref = derivedPort(branch)
+    const pref = derivedPort(branch, band)
     let port = pref && !taken.has(pref) ? pref : null
-    for (let i = 0; !port && i < PORT_SPAN; i++) {
-      const c = PORT_BASE + i
+    for (let i = 0; !port && i < band.span; i++) {
+      const c = band.base + i
       if (!taken.has(c)) port = c
     }
-    if (!port) throw new Error(`no free port in ${PORT_BASE}–${PORT_BASE + PORT_SPAN - 1} (${taken.size} assigned)`)
-    kept.push({ repo, branch, dir, port, at: new Date().toISOString() })
+    if (!port) throw new Error(`no free port in ${band.label} (${taken.size} assigned)`)
+    kept.push({ repo, branch, name, dir, port, band: band.label, at: new Date().toISOString() })
     writePorts(kept)
     return port
   })
 }
 
-function releasePort(repo, branch) {
+function releasePort(repo, branch, name) {
   return withPortLock(() => {
     const kept = readPorts().filter(liveAssignment)
-    const i = kept.findIndex((a) => a.repo === repo && a.branch === branch)
+    const i = kept.findIndex((a) => sameSlot(a, repo, branch, name))
     if (i < 0) return null
     const [gone] = kept.splice(i, 1)
     writePorts(kept)
@@ -380,18 +420,38 @@ function releasePort(repo, branch) {
   })
 }
 
-// Read side, for the viewer: what a branch's port actually is. An allocated
-// port is authoritative; otherwise fall back to what the repo's own formula
-// derives, which is what an unconverted repo is really using.
+// Read side, for the viewer. A worktree may hold SEVERAL ports (triton runs a
+// stack and a bridge admin UI), so this resolves to a list, not one number.
+// Keyed by worktree directory rather than by branch: a repo whose HEAD is
+// detached reserves under a stand-in name of its own devising, and the
+// directory is the one identifier both sides always agree on.
 const assignedPorts = memo(() => {
-  const m = new Map()
-  for (const a of readPorts()) if (liveAssignment(a)) m.set(`${a.repo} ${a.branch}`, a.port)
-  return m
+  const byDir = new Map(), bands = new Map()
+  for (const a of readPorts()) {
+    if (!liveAssignment(a)) continue
+    if (!byDir.has(a.dir)) byDir.set(a.dir, [])
+    byDir.get(a.dir).push({ name: nameOf(a), port: a.port })
+    // A repo's band is declared nowhere, but its own reservations reveal it.
+    // Without this, an unreserved worktree in a repo that uses a non-default
+    // band would be shown a port out of the wrong range entirely.
+    if (a.band && !bands.has(a.repo)) bands.set(a.repo, a.band)
+  }
+  for (const list of byDir.values()) list.sort((x, y) => x.port - y.port)
+  return { byDir, bands }
 })
 
-function portFor(project, branch) {
-  const hit = assignedPorts().get(`${project.common} ${branch}`)
-  return hit ? { port: hit, allocated: true } : { port: derivedPort(branch), allocated: false }
+// Reserved ports if there are any, else the single port this repo's own
+// formula derives — which is what an unconverted repo is really using — within
+// the band its sibling reservations imply.
+function portsFor(project, branch, dir) {
+  const { byDir, bands } = assignedPorts()
+  const held = byDir.get(dir)
+  if (held?.length) return { list: held, allocated: true }
+  if (!branch) return { list: [], allocated: false }
+  let band
+  try { band = parseBand(bands.get(project.common)) } catch { band = parseBand() }
+  const port = derivedPort(branch, band)
+  return { list: port ? [{ name: null, port }] : [], allocated: false }
 }
 
 // Allocated ports cannot clash with each other by construction, but a derived
@@ -400,11 +460,11 @@ function portFor(project, branch) {
 function portCollisionsUncached() {
   const byPort = new Map()
   for (const p of navSummary()) {
-    for (const b of p.branches) {
-      const { port } = portFor(p, b)
-      if (!port) continue
-      if (!byPort.has(port)) byPort.set(port, [])
-      byPort.get(port).push({ label: p.label, branch: b })
+    for (const wt of p.entries) {
+      for (const { port } of portsFor(p, wt.branch, wt.dir).list) {
+        if (!byPort.has(port)) byPort.set(port, [])
+        byPort.get(port).push({ label: p.label, branch: wt.branch ?? basename(wt.dir), dir: wt.dir })
+      }
     }
   }
   const clashes = new Map()
@@ -534,10 +594,12 @@ function collect(project) {
     wt.adoptedFrom = rec?.adoptedFrom
     wt.counts = wt.branch ? aheadBehind(git, wt.parent, wt.branch) : null
     wt.up = wt.branch ? serverUp(wt.dir) : false
-    const pf = wt.branch ? portFor(project, wt.branch) : { port: null, allocated: false }
-    wt.port = pf.port
+    const pf = portsFor(project, wt.branch, wt.dir)
+    wt.ports = pf.list
+    wt.port = pf.list[0]?.port ?? null // the link target; the rest are extras
     wt.portAllocated = pf.allocated
-    wt.portClash = wt.port ? (clashes.get(wt.port) ?? []).filter((u) => u.branch !== wt.branch) : []
+    wt.portClash = pf.list.flatMap(({ port }) =>
+      (clashes.get(port) ?? []).filter((u) => u.dir !== wt.dir).map((u) => ({ ...u, port })))
     wt.stale = !!wt.counts && wt.counts.ahead === 0 && wt.counts.behind > 0
     // Row color state. Leftover first: an archived session whose worktree
     // survived (Desktop archive normally removes it — detached-HEAD worktrees
@@ -573,7 +635,7 @@ function collect(project) {
     .filter((b) => b && !branches.has(b) && !parentKeys.has(b))
     .sort()
     .map((b) => {
-      const s = titlesByBranch.get(`${project.root} ${b}`)
+      const s = titlesByBranch.get(`${project.root}\u0000${b}`)
       return { loose: true, branch: b, title: s?.title, sessionAt: s?.at,
                sessionArchived: s?.archived, containedIn: containedIn(git, b), state: 'loose' }
     })
@@ -640,9 +702,8 @@ function renderText(model) {
     if (node.state === 'merged') bits.push('✓ merged into parent')
     if (node.db) bits.push(`db:${node.db}`)
     if (node.up) bits.push(`:${node.port} up`)
-    if (node.portClash.length) {
-      bits.push(`⚠ :${node.port} also ${node.portClash.map((u) => `${u.label}:${u.branch}`).join(', ')}`)
-    }
+    if (node.portAllocated) bits.push(node.ports.map((p) => `:${p.port}${p.name ? ` ${p.name}` : ''}`).join(' '))
+    for (const u of node.portClash) bits.push(`⚠ :${u.port} also ${u.label}:${u.branch}`)
     out.push(`${prefix}${tee} ${bits.filter(Boolean).join('  ')}`)
   })
   for (const w of model.unreachable) {
@@ -686,7 +747,7 @@ function renderHtml(model, projects) {
   const data = nodes.map((n) => ({
     title: n.title ?? null, dir: n.dir ?? null, slug: n.dir ? basename(n.dir) : n.branch, branch: n.branch,
     parent: n.parent ?? null, mark: n.mark ?? null, db: n.db ?? null, counts: n.counts ?? null,
-    up: n.up ?? false, port: n.port ?? null, portAllocated: n.portAllocated ?? false,
+    up: n.up ?? false, port: n.port ?? null, ports: n.ports ?? [], portAllocated: n.portAllocated ?? false,
     portClash: n.portClash ?? [], stale: n.stale ?? false, state: n.state,
     loose: n.loose ?? false, containedIn: n.containedIn ?? null,
     adoptedAt: n.adoptedAt ?? null, adoptedFrom: n.adoptedFrom ?? null,
@@ -832,12 +893,15 @@ function show(i) {
     return
   }
   const vs = d.parent === d.mainBranch ? d.mainBranch : 'parent (' + d.parent + ')'
-  const clash = d.portClash && d.portClash.length
-    ? ' <span class="warn">— same port also in use by ' + d.portClash.map((u) => u.label + ':' + u.branch).join(', ') + '</span>' : ''
+  const clash = (d.portClash || []).map((u) =>
+    '<br><span class="warn">:' + u.port + ' is also ' + u.label + ':' + u.branch + '</span>').join('')
   // A derived port is nobody's reservation — it is just what this repo's own
   // formula happens to produce, which is how two repos end up on one port.
-  const held = d.portAllocated ? ' <span class="dim2">(reserved)</span>'
+  const held = d.portAllocated ? ' <span class="dim2">reserved</span>'
     : ' <span class="dim2">(derived, not reserved — ' + attr('wt-tree --alloc-port') + ')</span>'
+  // A worktree can hold more than one (a stack and a bridge admin UI, say).
+  const extras = (d.ports || []).slice(1).map((p) =>
+    '<br>:' + p.port + (p.name ? ' <span class="dim2">' + attr(p.name) + '</span>' : '')).join('')
   const rows = [
     ['session', d.title ? d.title + (d.sessionActive ? ' — active' : d.sessionArchived ? ' — archived' : ' — inactive') : '<span class="warn">none found for this worktree</span>'],
     d.sessionAt ? ['last activity', fmt(d.sessionAt)] : null,
@@ -849,8 +913,10 @@ function show(i) {
     d.counts ? ['vs ' + vs, '<span class="ok">+' + d.counts.ahead + '</span> / <span class="bad">−' + d.counts.behind + '</span>' + (d.stale ? ' <span class="warn">— stale: no own commits, behind main</span>' : '')] : null,
     d.db ? ['db seed', d.db] : null,
     d.adoptedAt ? ['adopted', d.adoptedAt + (d.adoptedFrom ? ' at <code>' + d.adoptedFrom.slice(0, 7) + '</code>' : '')] : null,
-    d.up ? ['server', '<a href="http://localhost:' + d.port + '" target="_blank" rel="noopener">http://localhost:' + d.port + '</a> — up' + held + clash]
-      : (d.port ? ['server', 'down (port :' + d.port + ')' + held + clash] : null),
+    d.up ? ['server', '<a href="http://localhost:' + d.port + '" target="_blank" rel="noopener">http://localhost:' + d.port + '</a> — up'
+      + (d.ports[0] && d.ports[0].name ? ' <span class="dim2">' + attr(d.ports[0].name) + '</span>' : '') + held + extras + clash]
+      : (d.port ? ['server', 'down (:' + d.port + (d.ports[0] && d.ports[0].name ? ' ' + attr(d.ports[0].name) : '') + ')'
+        + held + extras + clash] : null),
     d.unreachable ? ['warning', '<span class="warn">unreachable: parent record forms a cycle — fix its wt-parent.json</span>'] : null,
     d.state === 'merged' ? ['finished', '<span class="ok">merged — every commit on this branch is in the parent</span>; archive the session in Claude Desktop, then delete the branch — from its loose row here, or: '
       + cmd('git -C ' + d.mainDir + ' branch -D ' + d.branch)] : null,
@@ -1019,20 +1085,22 @@ function adopt(parent) {
 // worktree: this is the entry point a repo's own worktree script calls in place
 // of deriving a port itself. Prints the port and nothing else, so it drops
 // straight into PORT="$(wt-tree --alloc-port)".
-function portCommand(mode, branchArg) {
-  let repo, branch, dir
+function portCommand(mode, branchArg, nameArg, bandArg) {
+  let repo, branch, dir, band
   try {
     repo = gitAt(process.cwd(), 'rev-parse', '--path-format=absolute', '--git-common-dir')
     dir = gitAt(process.cwd(), 'rev-parse', '--show-toplevel')
     branch = branchArg ?? gitAt(process.cwd(), 'rev-parse', '--abbrev-ref', 'HEAD')
   } catch { console.error('not inside a git repo'); process.exitCode = 1; return }
   if (!branch || branch === 'HEAD') { console.error('detached HEAD — pass a branch name'); process.exitCode = 1; return }
+  const name = nameArg ?? DEFAULT_NAME
   if (mode === 'release') {
-    const freed = releasePort(repo, branch)
-    console.error(freed ? `released :${freed} (${branch})` : `no assignment for ${branch}`)
+    const freed = releasePort(repo, branch, name)
+    console.error(freed ? `released :${freed} (${branch}, ${name})` : `no ${name} assignment for ${branch}`)
     return
   }
-  console.log(allocPort(repo, branch, dir))
+  try { band = parseBand(bandArg) } catch (e) { console.error(String(e.message)); process.exitCode = 1; return }
+  console.log(allocPort(repo, branch, name, dir, band))
 }
 
 const args = process.argv.slice(2)
@@ -1083,12 +1151,13 @@ if (flag('--help') || flag('-h')) {
     }
   }
 } else if (flag('--alloc-port') || flag('--release-port')) {
-  portCommand(flag('--release-port') ? 'release' : 'alloc', val('--alloc-port') ?? val('--release-port'))
+  portCommand(flag('--release-port') ? 'release' : 'alloc',
+    val('--alloc-port') ?? val('--release-port'), val('--name'), val('--band'))
 } else if (flag('--ports')) {
   const live = readPorts().filter(liveAssignment)
   if (!live.length) console.log('no ports assigned')
   for (const a of live.sort((x, y) => x.port - y.port)) {
-    console.log(`${a.port}  ${basename(dirname(a.repo)).padEnd(20)} ${a.branch.padEnd(38)} ${a.dir}`)
+    console.log(`${a.port}  ${basename(dirname(a.repo)).padEnd(14)} ${nameOf(a).padEnd(8)} ${(a.band ?? DEFAULT_BAND).padEnd(11)} ${a.branch}`)
   }
 } else if (flag('--list')) {
   for (const p of navSummary()) {
