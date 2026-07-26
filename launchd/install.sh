@@ -15,16 +15,34 @@ TEMPLATE="$REPO/launchd/$LABEL.plist"
 TARGET="$HOME/Library/LaunchAgents/$LABEL.plist"
 LOG="$HOME/Library/Logs/wt-tree.log"
 DOMAIN="gui/$(id -u)"
+# On PATH because other repos' worktree scripts call `wt-tree --alloc-port`.
+# ~/.local/bin is user-owned and already on PATH; Homebrew's bin is not ours.
+LINK="$HOME/.local/bin/wt-tree"
 
-# bootout is noisy and non-zero when nothing is loaded; that is not an error here.
-unload() { launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true; }
+# bootout is noisy and non-zero when nothing is loaded; that is not an error
+# here. It is also asynchronous — bootstrapping while the old instance is still
+# dying fails with EIO(5), so wait for the label to actually leave the domain.
+unload() {
+  launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+  for _ in $(seq 1 40); do
+    launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 || return 0
+    sleep 0.25
+  done
+  echo "warning: $LABEL still loaded after 10s" >&2
+}
 
 if [[ "${1:-}" == "--uninstall" ]]; then
   unload
   rm -f "$TARGET"
+  [[ "$(readlink "$LINK" 2>/dev/null)" == "$REPO/bin/wt-tree.mjs" ]] && rm -f "$LINK"
   echo "removed $LABEL"
   exit 0
 fi
+
+chmod +x "$REPO/bin/wt-tree.mjs"
+mkdir -p "$(dirname "$LINK")"
+ln -sfn "$REPO/bin/wt-tree.mjs" "$LINK"
+command -v wt-tree >/dev/null || echo "note: $(dirname "$LINK") is not on PATH" >&2
 
 NODE="$(command -v node || true)"
 [[ -x "$NODE" ]] || { echo "no node on PATH" >&2; exit 1; }

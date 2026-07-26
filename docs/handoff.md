@@ -146,9 +146,11 @@ render (`node bin/wt-tree.mjs` vs darksided's `npm run wt:tree`) as the acceptan
 
 - **Port:** kept **10450**, already clear of the 10501–11000 per-worktree band. Rich's
   concern was the per-*worktree* ports, which wt-tree doesn't assign — `worktree.sh`
-  does, per repo, so two repos can collide. wt-tree now detects and reports that;
-  mixing repo identity into the hash is a `worktree.sh` change for the retirement
-  milestone.
+  does, per repo. A fix inside `worktree.sh` was the wrong answer: a per-repo script
+  can't see other repos, so the most it could do is re-randomize. wt-tree is user-wide,
+  so allocation moved here — `wt-tree --alloc-port`, a locked registry at
+  `~/.local/state/wt-tree/ports.json`. Repointing darksided's `stack_port` at it belongs
+  to the retirement milestone.
 - **Mutating actions:** kept. Guards already re-derived server-side; added a
   known-project check so the daemon can't be pointed at an arbitrary path, and the
   project label now appears in the page so a row can't be actioned in the wrong repo.

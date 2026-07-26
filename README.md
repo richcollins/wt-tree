@@ -18,6 +18,31 @@ bin/wt-tree.mjs --serve [--port N]  # the page (what the LaunchAgent runs)
 bin/wt-tree.mjs --stop              # stop a backgrounded --serve
 ```
 
+## Port allocation
+
+A repo that gives each worktree its own dev server can't assign ports safely on its own:
+`10500 + cksum(branch) % 500 + 1` is scoped to one repo, so two repos collide by chance —
+and identical branch names (`main`, `master`, a shared slug) collide *every* time, with
+neither repo able to see it. wt-tree is user-wide, which is the only scope at which the
+question can be answered:
+
+```bash
+PORT="$(wt-tree --alloc-port)"        # in the worktree; prints the port, nothing else
+wt-tree --release-port                # give it back (removing the worktree also does)
+wt-tree --ports                       # every current reservation
+```
+
+Reservations live in `~/.local/state/wt-tree/ports.json`, one per `(repo, branch)`:
+sticky, so a worktree always gets the same answer; taken under an exclusive-create lock,
+so simultaneous worktree creations can't land on one slot; and reclaimed automatically
+once the worktree directory is gone. A first request prefers the port the old formula
+would have derived, so a repo adopting the allocator keeps the ports it already uses and
+only moves when one is genuinely taken.
+
+It's a CLI call rather than an endpoint on the daemon deliberately — worktrees get
+created when the agent may be down, and that must not fail. The page marks a port
+*reserved* or *derived, not reserved*, and still flags clashes either way.
+
 ## Always-on
 
 ```bash
@@ -26,7 +51,9 @@ npm run install:agent
 
 Templates `launchd/com.richcollins.wt-tree.plist` into `~/Library/LaunchAgents`,
 bootstraps it into `gui/$(id -u)` with `RunAtLoad` + `KeepAlive`, and waits for the port
-to answer. Logs to `~/Library/Logs/wt-tree.log`; `npm run uninstall:agent` removes it.
+to answer. Also symlinks `~/.local/bin/wt-tree`, since other repos' worktree scripts call
+`wt-tree --alloc-port`. Logs to `~/Library/Logs/wt-tree.log`; `npm run uninstall:agent`
+removes both.
 
 The daemon binds **127.0.0.1 only**. It can mutate git in any repo it discovers, so both
 mutating endpoints re-derive every guard server-side from a fresh collect, require an
@@ -43,12 +70,9 @@ merged-branch and leftover-worktree cleanup. No config file, no opt-in.
 | Convention | Gets you |
 |---|---|
 | `wt-tree --adopt <parent>` in a worktree | ● authoritative lineage instead of `~` reflog inference. Writes `wt-parent.json` into the worktree's git dir — untracked, so it can't be committed, and it dies with the worktree. `.claude/wt-parent.json` and `data/wt-parent.json` (darksided's `wt:adopt`) are read too. |
+| `PORT="$(wt-tree --alloc-port)"` instead of deriving one | a port no other worktree in any repo can be handed — see above |
 | `data/wt.pid` or `.claude/wt.pid` | the "server up" dot and a link to that worktree's dev server |
 | a `wt:adopt` npm script | the inspector's fix hint uses your command instead of `wt-tree --adopt` |
-
-Per-worktree dev-server ports follow darksided's formula, `10500 + cksum(branch) % 500 +
-1` — scoped per repo, so two worktrees in *different* repos can land on the same port and
-neither repo can tell. wt-tree sees all of them and flags the clash.
 
 ## Config
 
