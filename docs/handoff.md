@@ -122,7 +122,18 @@ Hardening the daemon needs (it now runs unattended and can mutate git in *any* r
    that has gone missing or is mid-rebase; per-project try/catch, render the failure in
    its card.
 
-## Retirement in darksided (last milestone)
+## Retirement in darksided (last milestone) — done
+
+Landed in darksided as `0cb6acb`, "chore(worktree): comply with the user-wide wt-tree,
+retire our own copy". `scripts/wt-tree.mjs` is gone, `worktree.sh tree` passes through to
+the installed `wt-tree` (and dies with an install hint if it is missing), and
+`stack_port` goes through a new `wt_port_for` that calls `wt-tree --alloc-port` and falls
+back to the old cksum formula on a machine without it. No `.claude/wt-tree.json` — that
+config file was dropped, see the top. Verified: the allocator hands a pre-existing branch
+exactly the port the formula derived (10827 for a probe branch, via both paths), so no
+worktree moves.
+
+The original plan for that commit follows.
 
 In the darksided repo, in one commit: delete `scripts/wt-tree.mjs`, repoint the `tree`
 subcommand in `scripts/worktree.sh` (it currently runs

@@ -90,5 +90,6 @@ merged-branch and leftover-worktree cleanup. No config file, no opt-in.
 `--register [path]`, `--forget [path]` and `--unhide [path]` edit `extra`/`hidden` for
 you; the `×` beside a project in the nav hides it.
 
-See [docs/handoff.md](docs/handoff.md) for the original spec and the one remaining
-milestone: retiring darksided's own copy of the script.
+darksided — the repo this was spun out of — has retired its own copy and now uses this
+one for both the tree and its port allocation. See [docs/handoff.md](docs/handoff.md) for
+the original spec.
