@@ -3,6 +3,15 @@
 Written 2026-07-26 from the darksided session that spun this project out. Read this
 first; it is the whole brief.
 
+> **Status, later the same day: built.** Everything below is done except the darksided
+> retirement (last section). `bin/wt-tree.mjs` is multi-project, discovery-driven and
+> loopback-bound; the LaunchAgent is installed and serving :10450. Two departures from
+> the plan as written: the per-repo `.claude/wt-tree.json` was **dropped** — everything
+> in it was either inferrable or a fixed path to probe, so repos opt in by following
+> conventions (`wt-tree --adopt`, a `wt.pid`) rather than by declaring them — and the
+> page focuses **one project at a time** behind a recency-sorted nav instead of stacking
+> a card per project. See [../README.md](../README.md) for what shipped.
+
 ## What we're building
 
 One **always-on, user-wide** process that renders the Claude Code worktree lineage of
@@ -133,10 +142,15 @@ render (`node bin/wt-tree.mjs` vs darksided's `npm run wt:tree`) as the acceptan
 - This is a new project session, not a chip: still open by restating the task and the
   approach in a few lines and let Rich correct course before you build.
 
-## Open for Rich
+## Open for Rich — resolved
 
-- Global default port: keep **10450** (darksided's current `--serve` port), or move it
-  clear of the per-project band entirely?
-- Should the page keep the mutating actions (remove leftover worktree, delete loose
-  branch) now that one daemon can act on every repo, or become read-only with
-  copy-me commands?
+- **Port:** kept **10450**, already clear of the 10501–11000 per-worktree band. Rich's
+  concern was the per-*worktree* ports, which wt-tree doesn't assign — `worktree.sh`
+  does, per repo, so two repos can collide. wt-tree now detects and reports that;
+  mixing repo identity into the hash is a `worktree.sh` change for the retirement
+  milestone.
+- **Mutating actions:** kept. Guards already re-derived server-side; added a
+  known-project check so the daemon can't be pointed at an arbitrary path, and the
+  project label now appears in the page so a row can't be actioned in the wrong repo.
+- **Per-repo config file:** dropped, see the status note at the top.
+- **Tabs:** stay scoped to the selected project — cleanup happens per project.

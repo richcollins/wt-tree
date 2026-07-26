@@ -4,13 +4,67 @@ One always-on, user-wide page showing the Claude Code **worktree lineage of ever
 project** — which sessions are live, which are archived leftovers, which branches are
 merged and safe to delete — at `http://localhost:10450`.
 
-Status: **scaffold**. `bin/wt-tree.mjs` is darksided's single-repo viewer, copied
-verbatim as the starting point. See [docs/handoff.md](docs/handoff.md) for the spec,
-what's already project-agnostic, what has to be generalized, and the plan to retire
-darksided's copy.
+Projects are discovered, not configured: the union of every `originCwd` in Claude
+Desktop's session history and every repo holding a `.claude/worktrees` under the scanned
+roots, validated with git and deduped by `--git-common-dir`. The page shows one project
+at a time — nav list on the left, most recently active first.
 
 ```bash
-node bin/wt-tree.mjs            # text tree
-node bin/wt-tree.mjs --serve    # web page (:10450)
-node bin/wt-tree.mjs --stop     # stop a backgrounded --serve
+bin/wt-tree.mjs                     # text tree for the project you're standing in
+bin/wt-tree.mjs --project darksided # …for a named project (path or label substring)
+bin/wt-tree.mjs --all               # …for every project
+bin/wt-tree.mjs --list              # projects, most recently active first
+bin/wt-tree.mjs --serve [--port N]  # the page (what the LaunchAgent runs)
+bin/wt-tree.mjs --stop              # stop a backgrounded --serve
 ```
+
+## Always-on
+
+```bash
+npm run install:agent
+```
+
+Templates `launchd/com.richcollins.wt-tree.plist` into `~/Library/LaunchAgents`,
+bootstraps it into `gui/$(id -u)` with `RunAtLoad` + `KeepAlive`, and waits for the port
+to answer. Logs to `~/Library/Logs/wt-tree.log`; `npm run uninstall:agent` removes it.
+
+The daemon binds **127.0.0.1 only**. It can mutate git in any repo it discovers, so both
+mutating endpoints re-derive every guard server-side from a fresh collect, require an
+`x-wt-tree` header (which forces a CORS preflight this server never grants), and refuse
+any project that discovery didn't turn up.
+
+## What a repo gets for free
+
+Tree, parents by reflog, ahead/behind, Desktop session titles, live/archived state,
+merged-branch and leftover-worktree cleanup. No config file, no opt-in.
+
+## Conventions a repo can follow
+
+| Convention | Gets you |
+|---|---|
+| `wt-tree --adopt <parent>` in a worktree | ● authoritative lineage instead of `~` reflog inference. Writes `wt-parent.json` into the worktree's git dir — untracked, so it can't be committed, and it dies with the worktree. `.claude/wt-parent.json` and `data/wt-parent.json` (darksided's `wt:adopt`) are read too. |
+| `data/wt.pid` or `.claude/wt.pid` | the "server up" dot and a link to that worktree's dev server |
+| a `wt:adopt` npm script | the inspector's fix hint uses your command instead of `wt-tree --adopt` |
+
+Per-worktree dev-server ports follow darksided's formula, `10500 + cksum(branch) % 500 +
+1` — scoped per repo, so two worktrees in *different* repos can land on the same port and
+neither repo can tell. wt-tree sees all of them and flags the clash.
+
+## Config
+
+`~/.config/wt-tree/config.json`, all optional — where to look, not what to enable:
+
+```json
+{
+  "roots": ["~/projects", "~/Documents", "~/claude-projects"],
+  "extra": ["/path/to/a/repo/outside/those/roots"],
+  "hidden": ["/path/to/a/repo/to/drop/from/the/view"],
+  "port": 10450
+}
+```
+
+`--register [path]`, `--forget [path]` and `--unhide [path]` edit `extra`/`hidden` for
+you; the `×` beside a project in the nav hides it.
+
+See [docs/handoff.md](docs/handoff.md) for the original spec and the one remaining
+milestone: retiring darksided's own copy of the script.
