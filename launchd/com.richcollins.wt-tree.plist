@@ -41,7 +41,12 @@
   <key>ThrottleInterval</key>
   <integer>10</integer>
 
+  <!-- NOT Background: that class is CPU- and I/O-throttled, and when the
+       machine is busy (Spotlight, mediaanalysisd, an OCR run) a page load went
+       from ~1s to 10s+ while the identical work in a foreground CLI process
+       stayed at 1s. This serves the user's browser on demand — it is
+       interactive, and idles at 0% CPU between requests either way. -->
   <key>ProcessType</key>
-  <string>Background</string>
+  <string>Interactive</string>
 </dict>
 </plist>
