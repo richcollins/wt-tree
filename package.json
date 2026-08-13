@@ -10,6 +10,7 @@
     "tree": "node bin/wt-tree.mjs",
     "serve": "node bin/wt-tree.mjs --serve",
     "stop": "node bin/wt-tree.mjs --stop",
+    "install:app": "bash app/build-app.sh",
     "install:agent": "bash launchd/install.sh",
     "uninstall:agent": "bash launchd/install.sh --uninstall"
   }

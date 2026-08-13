@@ -69,6 +69,23 @@ mutating endpoints re-derive every guard server-side from a fresh collect, requi
 `x-wt-tree` header (which forces a CORS preflight this server never grants), and refuse
 any project that discovery didn't turn up.
 
+## Dock icon
+
+```bash
+npm run install:app          # build ~/Applications/wt-tree.app
+app/build-app.sh --dock      # …and pin it to the Dock
+```
+
+A one-window WKWebView shell (`app/Main.swift`, ~120 lines) around the same page, so the
+viewer gets a dock icon and a window of its own instead of a browser tab. It holds no
+state and starts nothing: if the daemon is down it says so and retries for ~15s, since
+`KeepAlive` means unreachable usually means mid-restart. `WT_TREE_URL` overrides the
+address for a non-default `port`.
+
+The icon is `app/icon.svg` — the tree's own connectors and status colors — rasterized by
+`rsvg-convert` into an iconset at build time. Building needs `librsvg` and `swiftc`; the
+bundle is ad-hoc signed, so it's local-only and never leaves this machine.
+
 ## What a repo gets for free
 
 Tree, parents by reflog, ahead/behind, Desktop session titles, live/archived state,

@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fdfcf9"/>
+      <stop offset="1" stop-color="#e7e5db"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.9"/>
+      <stop offset="1" stop-color="#c9c7bb" stop-opacity="0.9"/>
+    </linearGradient>
+  </defs>
+
+  <!-- squircle plate on the standard macOS 824/1024 grid -->
+  <rect x="100" y="100" width="824" height="824" rx="185" ry="185" fill="url(#paper)"/>
+  <rect x="100.5" y="100.5" width="823" height="823" rx="185" ry="185" fill="none" stroke="url(#rim)" stroke-width="3"/>
+
+  <!-- lineage: a trunk with three elbowed branches, drawn like the tree's own connectors -->
+  <g transform="translate(-61,28)">
+  <g fill="none" stroke="#b3b1a6" stroke-width="17" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M332 320 L332 686"/>
+    <path d="M332 430 L620 430" stroke="#9c9a8f"/>
+    <path d="M332 558 L620 558" stroke="#9c9a8f"/>
+    <path d="M332 686 L620 686" stroke="#9c9a8f"/>
+  </g>
+
+  <!-- a branch of a branch: the ● recorded-parent case -->
+  <g fill="none" stroke="#9c9a8f" stroke-width="17" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M660 430 L660 494 L790 494"/>
+  </g>
+
+  <circle cx="332" cy="290" r="46" fill="#33322e"/>
+  <circle cx="660" cy="430" r="39" fill="#185fa5"/>
+  <circle cx="830" cy="494" r="30" fill="#3b6d11"/>
+  <circle cx="660" cy="558" r="39" fill="#3b6d11"/>
+  <circle cx="660" cy="686" r="39" fill="#a9a79c"/>
+  </g>
+</svg>
