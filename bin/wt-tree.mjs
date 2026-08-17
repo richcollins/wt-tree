@@ -42,7 +42,10 @@
 //                               branch ⇒ no reset), lineage recorded in
 //                               <gitdir>/wt-parent.json, then the repo's
 //                               .claude/wt-hooks/adopt-seed if it has one
-//                               (--db passes through to it)
+//                               (--db passes through to it). Keep the word
+//                               "adopt-seed" in this --help text: darksided's
+//                               wt:adopt shim greps for it to detect a wt-tree
+//                               that predates the hook protocol.
 //   wt-tree --alloc-port [br]   reserve this worktree's dev-server port and
 //                               print it — user-wide, so no two worktrees in
 //                               any repo can be handed the same one.
