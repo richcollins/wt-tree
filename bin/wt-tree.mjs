@@ -36,7 +36,13 @@
 //   wt-tree --list              projects, most recently active first
 //   wt-tree --serve [--port N]  the page (this is what the LaunchAgent runs)
 //   wt-tree --stop              stop a --serve started in the background
-//   wt-tree --adopt <parent>    record this worktree's lineage parent
+//   wt-tree --adopt <parent>    make this worktree a child of <parent>: guarded
+//              [--db <v>]       reset --hard onto it (refused if any commit on
+//                               HEAD would be orphaned; parent = default
+//                               branch ⇒ no reset), lineage recorded in
+//                               <gitdir>/wt-parent.json, then the repo's
+//                               .claude/wt-hooks/adopt-seed if it has one
+//                               (--db passes through to it)
 //   wt-tree --alloc-port [br]   reserve this worktree's dev-server port and
 //                               print it — user-wide, so no two worktrees in
 //                               any repo can be handed the same one.
@@ -48,7 +54,7 @@
 //   wt-tree --register [path]   add a repo outside the scanned roots
 //   wt-tree --forget [path]     drop a project from the view
 //   wt-tree --unhide [path]     undo --forget (bare: list what's hidden)
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { readFileSync, readdirSync, existsSync, writeFileSync, unlinkSync, mkdirSync, renameSync, statSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
@@ -1055,30 +1061,102 @@ function stopServe() {
   try { unlinkSync(PIDFILE) } catch { /* already gone */ }
 }
 
-// `--adopt <parent>`: record this worktree's lineage parent where wt-tree looks
-// for it first — the worktree's own git dir, which is untracked and dies with
-// the worktree. Without a record, lineage falls back to reflog inference (~),
-// which is right most of the time but not authoritative.
-function adopt(parent) {
+// The repo's default branch: origin/HEAD if the remote says, else main, else
+// master. Used by --adopt as the "already forked from it" case and as the
+// second root of the orphan check.
+function defaultBranch(dir) {
+  try { return gitAt(dir, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD').replace(/^origin\//, '') } catch { /* no origin/HEAD */ }
+  for (const b of ['main', 'master']) {
+    try { gitAt(dir, 'rev-parse', '--verify', '-q', `refs/heads/${b}`); return b } catch { /* absent */ }
+  }
+  return 'main'
+}
+
+// `--adopt <parent> [--db <v>]`: make this worktree a child of <parent>. Task
+// chips always fork from the default branch, so a session continuing side-
+// branch work runs this as its first act. Ported from darksided's
+// scripts/worktree.sh `adopt`, minus the db seeding — that is repo-specific and
+// lives behind the adopt-seed hook below.
+//
+//   1. guards: linked worktree only; a real branch that isn't the default one;
+//      <parent> is a local or origin branch other than this one.
+//   2. reset (parent ≠ default only): every commit on HEAD must already be
+//      reachable from the default branch or from <parent> — reachability, not a
+//      freshness heuristic — so `reset --hard <parent>` can never orphan work.
+//      A fresh chip (HEAD = a default-branch commit) passes; a branch with its
+//      own commits refuses and lists them. Re-running is safe: HEAD ⊆ parent ⇒
+//      the reset is a no-op. Parent = default ⇒ record only.
+//   3. record: <gitdir>/wt-parent.json — untracked, dies with the worktree, and
+//      the first place wt-tree, finish-worktree and watch-main.sh look. Schema:
+//        { parent, branch, adoptedFrom: <parent sha>, adoptedAt: <ISO UTC>,
+//          dbSource?: <only when the seed hook ran> }
+//      Written before the hook, so lineage lands even if seeding fails.
+//   4. seed hook (opt-in): an executable at <repo>/.claude/wt-hooks/adopt-seed,
+//      run after the reset with env WT_PARENT, WT_PARENT_REF, WT_PARENT_DIR
+//      (the parent branch's worktree, empty if none), WT_DEFAULT_BRANCH, WT_DB
+//      (the --db value, empty if absent), WT_RESULT (a file path) and args
+//      `<parent> [--db <v>]`. Absent ⇒ skipped silently. Its output streams
+//      through; writing `dbSource: <v>` to $WT_RESULT sets the record's
+//      dbSource (else --db's value). Non-zero exit ⇒ adopt exits non-zero,
+//      record already written.
+function adopt(parent, db) {
   const dir = process.cwd()
-  let gitDir, branch, head
+  const refuse = (msg) => { console.error(`refused: ${msg}`); process.exitCode = 1 }
+  let gitDir, top, branch
   try {
     gitDir = gitAt(dir, 'rev-parse', '--absolute-git-dir')
+    top = gitAt(dir, 'rev-parse', '--show-toplevel')
     branch = gitAt(dir, 'rev-parse', '--abbrev-ref', 'HEAD')
-    head = gitAt(dir, 'rev-parse', 'HEAD')
-  } catch { console.error('not inside a git worktree'); process.exitCode = 1; return }
-  if (!/\/worktrees\//.test(gitDir)) {
-    console.error('refused: this is the main checkout, not a linked worktree')
-    process.exitCode = 1
-    return
+  } catch { return refuse('not inside a git worktree') }
+  if (!/\/worktrees\//.test(gitDir)) return refuse('this is the main checkout, not a linked worktree')
+  const dflt = defaultBranch(top)
+  if (branch === 'HEAD') return refuse('detached HEAD — adopt needs a branch')
+  if (branch === dflt) return refuse(`on '${branch}' — adopt runs on a worktree branch, not the default branch`)
+  if (parent === branch) return refuse(`'${branch}' cannot be its own parent`)
+  let pref
+  for (const r of [`refs/heads/${parent}`, `refs/remotes/origin/${parent}`]) {
+    try { gitAt(top, 'rev-parse', '--verify', '-q', r); pref = r; break } catch { /* try next */ }
   }
-  if (parent === branch) { console.error(`refused: ${branch} cannot be its own parent`); process.exitCode = 1; return }
-  try { gitAt(dir, 'rev-parse', '--verify', `${parent}^{commit}`) }
-  catch { console.error(`refused: no such branch "${parent}"`); process.exitCode = 1; return }
+  if (!pref) return refuse(`no such branch: ${parent} (local or origin)`)
+  const psha = gitAt(top, 'rev-parse', pref)
+
+  if (parent !== dflt) {
+    const dirty = gitAt(top, 'status', '--porcelain').split('\n').filter((l) => l && !l.startsWith('??'))
+    if (dirty.length) return refuse('tracked changes present — commit or stash before adopt (reset --hard would lose them)')
+    const orphans = gitAt(top, 'log', '--oneline', 'HEAD', '--not', dflt, pref).split('\n').filter(Boolean)
+    if (orphans.length) {
+      console.error(orphans.map((l) => `     ${l}`).join('\n'))
+      return refuse(`${orphans.length} commit(s) on '${branch}' reachable from neither ${dflt} nor '${parent}' — reset would orphan them`)
+    }
+    console.log(`resetting '${branch}' onto ${pref}`)
+    gitAt(top, 'reset', '--hard', pref)
+  } else {
+    console.log(`parent is ${dflt} — branch already forked from it, no reset`)
+  }
+
   const file = join(gitDir, 'wt-parent.json')
-  const rec = { parent, branch, adoptedAt: new Date().toISOString(), adoptedFrom: head }
+  const rec = { parent, branch, adoptedFrom: psha, adoptedAt: new Date().toISOString() }
   writeFileSync(file, `${JSON.stringify(rec, null, 2)}\n`)
-  console.log(`recorded ${branch} → ${parent}\n  ${file}`)
+  console.log(`lineage recorded: ${file} (finish-worktree merges back into '${parent}')`)
+
+  const hook = join(top, '.claude', 'wt-hooks', 'adopt-seed')
+  if (existsSync(hook)) {
+    const pdir = gitAt(top, 'worktree', 'list', '--porcelain').split('\n\n')
+      .map((blk) => blk.split('\n'))
+      .find((ls) => ls.includes(`branch refs/heads/${parent}`))?.[0]?.replace(/^worktree /, '') ?? ''
+    const result = join(gitDir, 'wt-adopt-seed.result')
+    try { unlinkSync(result) } catch { /* none */ }
+    const env = { ...process.env, WT_PARENT: parent, WT_PARENT_REF: pref, WT_PARENT_DIR: pdir, WT_DEFAULT_BRANCH: dflt, WT_DB: db ?? '', WT_RESULT: result }
+    const hargs = db ? [parent, '--db', db] : [parent]
+    console.log(`seed hook: .claude/wt-hooks/adopt-seed ${hargs.join(' ')}`)
+    const r = spawnSync(hook, hargs, { cwd: top, env, stdio: 'inherit' })
+    if (r.error) return refuse(`seed hook failed to run: ${r.error.message}`)
+    let src = db
+    try { src = readFileSync(result, 'utf8').match(/^dbSource:\s*(\S+)/m)?.[1] ?? src; unlinkSync(result) } catch { /* hook wrote none */ }
+    if (r.status !== 0) return refuse(`seed hook exited ${r.status} — lineage is recorded, seeding is not`)
+    if (src) { rec.dbSource = src; writeFileSync(file, `${JSON.stringify(rec, null, 2)}\n`) }
+  }
+  console.log('   tree: wt-tree')
 }
 
 // `--alloc-port [branch]` / `--release-port [branch]`, run from inside the
@@ -1126,8 +1204,8 @@ if (flag('--help') || flag('-h')) {
   stopServe()
 } else if (flag('--adopt')) {
   const parent = val('--adopt')
-  if (!parent) { console.error('usage: wt-tree --adopt <parent-branch>'); process.exitCode = 1 }
-  else adopt(parent)
+  if (!parent) { console.error('usage: wt-tree --adopt <parent-branch> [--db <value>]'); process.exitCode = 1 }
+  else adopt(parent, val('--db'))
 } else if (flag('--register') || flag('--forget') || flag('--unhide')) {
   const cfg = loadConfig()
   if (flag('--unhide') && !val('--unhide')) {

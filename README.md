@@ -16,7 +16,61 @@ bin/wt-tree.mjs --all               # …for every project
 bin/wt-tree.mjs --list              # projects, most recently active first
 bin/wt-tree.mjs --serve [--port N]  # the page (what the LaunchAgent runs)
 bin/wt-tree.mjs --stop              # stop a backgrounded --serve
+bin/wt-tree.mjs --adopt <parent>    # in a worktree: guarded reset onto <parent> + lineage record
 ```
+
+## Adopting a parent branch
+
+Task chips always fork from the default branch. A session continuing side-branch work
+runs this as its first act to become a real child of that branch:
+
+```bash
+wt-tree --adopt <parent>              # in the worktree
+wt-tree --adopt <parent> --db prod    # …with a value passed through to the seed hook
+```
+
+What it does, in order (ported from darksided's `scripts/worktree.sh adopt`, so every
+repo gets it):
+
+1. **Guards.** Linked worktree only, never the main checkout; a real branch that isn't the
+   default branch (`origin/HEAD`, else `main`, else `master`); `<parent>` is a local or
+   `origin/` branch other than the current one; no tracked changes (untracked files are
+   fine) when a reset is coming.
+2. **Guarded reset** — only when `<parent>` isn't the default branch. Every commit on HEAD
+   must already be reachable from the default branch or from `<parent>`
+   (`git rev-list HEAD --not <default> <parent>` empty), then `git reset --hard <parent>`.
+   Reachability, not a freshness heuristic: a fresh chip (HEAD = a default-branch commit)
+   passes; a branch with commits of its own is refused with those commits listed, since the
+   reset would orphan them. Re-running is safe — HEAD contained in the parent makes the
+   reset a no-op. Parent = default branch ⇒ record only, the branch already forked from it.
+3. **Lineage record** at `<worktree gitdir>/wt-parent.json` — untracked, dies with the
+   worktree, and the first place the viewer looks (`.claude/wt-parent.json` and
+   `data/wt-parent.json` are read as fallbacks). It's written before the seed hook runs, so
+   lineage lands even when seeding fails. **The schema is a contract**: the user-wide
+   `finish-worktree` skill (merge target) and `~/.claude-code/hooks/watch-main.sh` (the
+   ancestor chain it watches for advances) both consume it.
+
+   ```json
+   { "parent": "<branch>", "branch": "<this branch>",
+     "adoptedFrom": "<parent sha at adopt time>", "adoptedAt": "<ISO UTC>",
+     "dbSource": "<only when the seed hook ran>" }
+   ```
+
+4. **Seed hook, opt-in.** Anything repo-specific that should follow the reset — darksided
+   copies the parent worktree's SQLite db, say — lives in an executable at
+   `<repo>/.claude/wt-hooks/adopt-seed`. Absent ⇒ skipped silently. It runs from the
+   worktree root, output streaming through, with args `<parent> [--db <v>]` and env:
+
+   | var | value |
+   |---|---|
+   | `WT_PARENT` / `WT_PARENT_REF` | the parent branch and the ref it resolved to |
+   | `WT_PARENT_DIR` | the parent branch's worktree, from `git worktree list` (empty if none) |
+   | `WT_DEFAULT_BRANCH` | what step 1 resolved |
+   | `WT_DB` | the `--db` value, empty if absent — wt-tree attaches no meaning to it |
+   | `WT_RESULT` | a file path; write `dbSource: <v>` to it to set the record's `dbSource` (else `--db`'s value) |
+
+   Non-zero exit ⇒ `--adopt` exits non-zero; the record is already written, `dbSource`
+   omitted.
 
 ## Port allocation
 
@@ -95,7 +149,8 @@ merged-branch and leftover-worktree cleanup. No config file, no opt-in.
 
 | Convention | Gets you |
 |---|---|
-| `wt-tree --adopt <parent>` in a worktree | ● authoritative lineage instead of `~` reflog inference. Writes `wt-parent.json` into the worktree's git dir — untracked, so it can't be committed, and it dies with the worktree. `.claude/wt-parent.json` and `data/wt-parent.json` (darksided's `wt:adopt`) are read too. |
+| `wt-tree --adopt <parent>` in a worktree | the guarded reset onto the parent and ● authoritative lineage instead of `~` reflog inference — see above. `.claude/wt-parent.json` and `data/wt-parent.json` are read as fallbacks. |
+| `.claude/wt-hooks/adopt-seed` executable | your repo-specific seeding (db copy, server state) runs after that reset, with the parent's worktree dir and any `--db` value handed in |
 | `PORT="$(wt-tree --alloc-port)"` instead of deriving one | a port no other worktree in any repo can be handed — see above |
 | `data/wt.pid` or `.claude/wt.pid` | the "server up" dot and a link to that worktree's dev server |
 | a `wt:adopt` npm script | the inspector's fix hint uses your command instead of `wt-tree --adopt` |
