@@ -563,13 +563,6 @@ function claimOf(dir) {
   } catch { return null }
 }
 
-// No modified tracked files (an untracked data/ is throwaway by design).
-function cleanTracked(dir) {
-  try {
-    return gitAt(dir, 'status', '--porcelain').split('\n').filter((l) => l && !l.startsWith('??')).length === 0
-  } catch { return false }
-}
-
 // Refs (other than the branch itself and its own remote twin) whose history
 // contains the branch tip — non-empty means deleting the ref orphans nothing.
 function containedIn(git, branch) {
@@ -647,6 +640,14 @@ function collect(project) {
     wt.portClash = pf.list.flatMap(({ port }) =>
       (clashes.get(port) ?? []).filter((u) => u.dir !== wt.dir).map((u) => ({ ...u, port })))
     wt.stale = !!wt.counts && wt.counts.ahead === 0 && wt.counts.behind > 0
+    // Modified tracked files, counted once — the state ladder below and the
+    // health cut in the page both need it (untracked data/ stays throwaway).
+    let dirty = null
+    try {
+      dirty = gitAt(wt.dir, 'status', '--porcelain').split('\n').filter((l) => l && !l.startsWith('??')).length
+    } catch { /* unreadable tree — treat as not provably clean */ }
+    wt.dirty = dirty
+    const clean = dirty === 0
     // Row color state. Leftover first: an archived session whose worktree
     // survived (Desktop archive normally removes it — detached-HEAD worktrees
     // have escaped twice) is cleanup debt, not an inactive session. A recordless
@@ -661,9 +662,9 @@ function collect(project) {
     // tiebreaker against a fresh adoption (also ahead-0, clean) is the claim:
     // nothing to route AND the claiming session is gone ⇒ a halted cleanup.
     const finishedRecorded = rec && wt.claim && !wt.claimantLive
-      && wt.counts?.ahead === 0 && cleanTracked(wt.dir)
+      && wt.counts?.ahead === 0 && clean
     wt.state = wt.sessionArchived ? 'leftover'
-      : (noRecordSideChild && wt.counts?.ahead === 0 && cleanTracked(wt.dir)) || finishedRecorded ? 'merged'
+      : (noRecordSideChild && wt.counts?.ahead === 0 && clean) || finishedRecorded ? 'merged'
       : noRecordSideChild ? 'norecord'
       : (wt.sessionActive || wt.claimantLive ? 'normal' : 'inactive')
   }
@@ -797,14 +798,32 @@ function renderHtml(model, projects) {
   // or remote ⇒ noworktree. Synthetic connectors and the root row carry no
   // category — they're structure, never filtered.
   const catOf = (n) => (n.sessionActive || n.claimantLive) ? 'active' : n.dir ? 'nosession' : 'noworktree'
+  // The health cut: "working as expected" vs "something is wrong". Wrong means
+  // ignoring the row loses something (stranded commits, orphaned edits), a
+  // record would mis-route or hide work (norecord, cycle), or a bug symptom is
+  // showing (astray claimant, port clash). Everything else — live, paused,
+  // finished-awaiting-sweep, a contained loose ref — is the lifecycle working
+  // as designed, however far it has decayed.
+  const probsOf = (n) => {
+    const out = []
+    if (n.loose && !(n.containedIn?.length)) out.push('commits reachable from no other ref — work stranded')
+    if (n.state === 'leftover') out.push('session archived but the worktree survived')
+    if (n.state === 'norecord') out.push('unmerged side-branch work with no wt-parent record — finish would mis-route')
+    if (n.claimantAstray) out.push('claimant is live but standing outside this worktree')
+    if (n.dirty > 0 && !n.sessionActive && !n.claimantLive) out.push(`${n.dirty} modified tracked file(s), no live session to own them`)
+    if (n.portClash?.length) out.push('port clash on ' + [...new Set(n.portClash.map((u) => ':' + u.port))].join(' '))
+    if (model.unreachable.includes(n)) out.push('unreachable — parent record forms a cycle')
+    return out
+  }
   // A row is a LOGICAL worktree — the work item, whatever physical shape it's
   // in — so its title waterfalls: session name, else the worktree dir name,
   // else the branch (all a loose ref has left).
   const titleOf = (node) => node.title ?? (node.dir ? basename(node.dir) : node.branch)
   const rowFor = (node, depth) => {
     const i = nodes.length
+    const probs = probsOf(node)
     nodes.push(node)
-    rows.push(`<div class="row s-${node.state}" data-i="${i}" data-cat="${catOf(node)}" style="padding-left:${22 * (depth + 1)}px">${esc(titleOf(node))}</div>`)
+    rows.push(`<div class="row s-${node.state}" data-i="${i}" data-cat="${catOf(node)}" data-ok="${probs.length ? 0 : 1}" style="padding-left:${22 * (depth + 1)}px">${probs.length ? '<span class="pmark" title="' + esc(probs.join('; ')) + '">!</span> ' : ''}${esc(titleOf(node))}</div>`)
   }
   // The main checkout leads the tree as a row of its own — waterfall-titled
   // like the rest, full path in the inspector, and no data-cat so no pill ever
@@ -824,13 +843,14 @@ function renderHtml(model, projects) {
     title: n.title ?? null, dir: n.dir ?? null, slug: n.dir ? basename(n.dir) : n.branch, branch: n.branch,
     parent: n.parent ?? null, mark: n.mark ?? null, db: n.db ?? null, counts: n.counts ?? null,
     up: n.up ?? false, port: n.port ?? null, ports: n.ports ?? [], portAllocated: n.portAllocated ?? false,
-    portClash: n.portClash ?? [], stale: n.stale ?? false, state: n.state,
+    portClash: n.portClash ?? [], stale: n.stale ?? false, state: n.state, dirty: n.dirty ?? null,
     loose: n.loose ?? false, remoteOnly: n.remoteOnly ?? false, containedIn: n.containedIn ?? null,
     root: n.root ?? false,
     adoptedAt: n.adoptedAt ?? null, adoptedFrom: n.adoptedFrom ?? null,
     sessionAt: n.sessionAt ?? null, sessionArchived: n.sessionArchived ?? null,
     sessionActive: n.sessionActive ?? false, unreachable: model.unreachable.includes(n),
     claim: n.claim ?? null, claimantLive: n.claimantLive ?? false, claimantAstray: n.claimantAstray ?? false,
+    problems: probsOf(n),
     mainBranch: model.mainBranch, mainDir: model.main.dir,
   }))
   return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -862,7 +882,7 @@ function renderHtml(model, projects) {
   .card { background: var(--card); border: 0.5px solid var(--border); border-radius: 12px; padding: 16px 20px; }
   h1 { font-size: 16px; font-weight: 500; margin: 0; }
   .row.root { margin-top:6px; margin-left:0; border-left:0; font-weight:500; }
-  .tabs { display:flex; gap:4px; margin:10px 0 4px; }
+  .tabs { display:flex; flex-wrap:wrap; gap:4px; margin:10px 0 4px; }
   .tabs button { font: 12px system-ui, sans-serif; color:var(--muted); background:none; border:0.5px solid transparent; border-radius:8px; padding:2px 10px; cursor:pointer; }
   .tabs button.on { color:var(--fg); border-color:var(--border); background:var(--bg); }
   #none { color:var(--muted); font-size:12px; padding-left:22px; }
@@ -875,6 +895,7 @@ function renderHtml(model, projects) {
   .s-merged { color: var(--ok); }
   .s-loose { color: var(--muted); font-family: ui-monospace, Menlo, monospace; font-size:13px; }
   .s-leftover { color: var(--muted); text-decoration: line-through; }
+  .pmark { color:var(--warn); font-weight:600; }
   .dim2 { color:var(--muted); font-size:12px; }
   #insp { background: var(--card); border: 0.5px solid var(--border); border-radius: 12px; padding: 14px 20px; font-size: 13px; position: sticky; top: 24px; }
   #insp .empty { color: var(--muted); }
@@ -900,6 +921,8 @@ function renderHtml(model, projects) {
   <h1>${esc(p.label)}</h1>
   <div class="tabs">
     <button data-tab="all">All</button>
+    <button data-tab="ok">OK</button>
+    <button data-tab="attention">Attention</button>
     <button data-tab="active">Active</button>
     <button data-tab="nosession">No Session</button>
     <button data-tab="noworktree">No Worktree</button>
@@ -995,6 +1018,9 @@ function show(i) {
     d.sessionAt ? ['last activity', fmt(d.sessionAt)] : null,
     ['branch', '<code>' + (d.branch ?? '(detached)') + '</code>'],
     ['worktree', '<code>' + d.dir + '</code>'],
+    d.dirty > 0 ? ['tree', (d.sessionActive || d.claimantLive
+      ? '<span class="dim2">' + d.dirty + ' modified tracked file(s) — its session’s work in progress</span>'
+      : '<span class="warn">' + d.dirty + ' modified tracked file(s), no live session to own them</span>')] : null,
     ['parent', '<code>' + d.parent + '</code> — ' + (d.mark === '●' ? 'recorded in wt-parent.json'
       : d.mark === '~' ? (d.state === 'merged' ? 'inferred from reflog — record cleaned up on finish' : '<span class="warn">inferred from reflog (no wt-parent.json)</span>')
       : '<span class="warn">unknown (no record, no reflog hint)</span>')],
@@ -1023,8 +1049,10 @@ function show(i) {
 }
 document.querySelectorAll('.row[data-i]').forEach((el) =>
   el.addEventListener('click', () => show(el.dataset.i)))
-const counts = { all: 0, active: 0, nosession: 0, noworktree: 0 }
-document.querySelectorAll('.row[data-cat]').forEach((r) => { counts[r.dataset.cat]++; counts.all++ })
+const counts = { all: 0, ok: 0, attention: 0, active: 0, nosession: 0, noworktree: 0 }
+document.querySelectorAll('.row[data-cat]').forEach((r) => {
+  counts[r.dataset.cat]++; counts.all++; counts[r.dataset.ok === '1' ? 'ok' : 'attention']++
+})
 document.querySelectorAll('.tabs button').forEach((b) => {
   b.textContent += ' ' + counts[b.dataset.tab]
   b.addEventListener('click', () => setTab(b.dataset.tab))
@@ -1033,7 +1061,8 @@ function setTab(t) {
   document.querySelectorAll('.tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === t))
   let n = 0
   document.querySelectorAll('.row[data-cat]').forEach((r) => {
-    const show = t === 'all' || r.dataset.cat === t
+    const show = t === 'all' || (t === 'ok' ? r.dataset.ok === '1'
+      : t === 'attention' ? r.dataset.ok === '0' : r.dataset.cat === t)
     r.style.display = show ? '' : 'none'
     if (show) n++
   })
