@@ -8,6 +8,16 @@ import WebKit
 let defaultURL = URL(string: ProcessInfo.processInfo.environment["WT_TREE_URL"]
                        ?? "http://localhost:10450")!
 
+// With .fullSizeContentView the web view sits under the (transparent) titlebar
+// and swallows the mouse-downs that would drag the window. This invisible strip
+// sits over the titlebar area and hands them back to the window.
+final class DragStrip: NSView {
+  override func mouseDown(with event: NSEvent) {
+    if event.clickCount == 2 { window?.performZoom(nil); return }
+    window?.performDrag(with: event)
+  }
+}
+
 final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
   var window: NSWindow!
   var web: WKWebView!
@@ -36,10 +46,12 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     window.setFrameAutosaveName("wt-tree-main")
 
     let content = window.contentView!
-    for v in [web!, banner!] {
+    let drag = DragStrip()
+    for v in [web!, banner!, drag] {
       v.translatesAutoresizingMaskIntoConstraints = false
       content.addSubview(v)
     }
+    let below = window.contentLayoutGuide as! NSLayoutGuide  // content area minus titlebar
     NSLayoutConstraint.activate([
       web.topAnchor.constraint(equalTo: content.topAnchor),
       web.bottomAnchor.constraint(equalTo: content.bottomAnchor),
@@ -47,6 +59,10 @@ final class Controller: NSObject, NSApplicationDelegate, WKNavigationDelegate {
       web.trailingAnchor.constraint(equalTo: content.trailingAnchor),
       banner.centerXAnchor.constraint(equalTo: content.centerXAnchor),
       banner.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+      drag.topAnchor.constraint(equalTo: content.topAnchor),
+      drag.bottomAnchor.constraint(equalTo: below.topAnchor),
+      drag.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+      drag.trailingAnchor.constraint(equalTo: content.trailingAnchor),
     ])
 
     window.makeKeyAndOrderFront(nil)
