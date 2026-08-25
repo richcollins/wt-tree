@@ -863,7 +863,7 @@ function renderHtml(model, projects) {
             --ok:#97c459; --bad:#f09595; --warn:#fac775; --accent:#85b7eb; }
   }
   body { margin:0; padding:24px; background:var(--bg); color:var(--fg); font: 14px/2 system-ui, sans-serif; }
-  .wrap { max-width: 1360px; margin: 0 auto; display: grid; grid-template-columns: 220px 380px minmax(0,1fr); gap: 16px; align-items: start; }
+  .wrap { max-width: 1360px; margin: 0 auto; display: grid; grid-template-columns: 220px fit-content(560px) minmax(0,1fr); gap: 16px; align-items: start; }
   @media (max-width: 1080px) { .wrap { grid-template-columns: 220px minmax(0,1fr); } #insp { grid-column: 1 / -1; position: static; } }
   @media (max-width: 720px) { .wrap { grid-template-columns: minmax(0,1fr); } #insp { grid-column: auto; } }
   nav { background: var(--card); border: 0.5px solid var(--border); border-radius: 12px; padding: 10px 8px; position: sticky; top: 24px; }
@@ -879,14 +879,14 @@ function renderHtml(model, projects) {
   nav .r:hover button.hide { visibility: visible; }
   button.hide:hover { color: var(--bad); }
   nav .foot { font-size: 11px; color: var(--muted); margin: 6px 0 0 10px; }
-  .card { background: var(--card); border: 0.5px solid var(--border); border-radius: 12px; padding: 16px 20px; }
+  .card { background: var(--card); border: 0.5px solid var(--border); border-radius: 12px; padding: 16px 20px; box-sizing: border-box; min-width: 380px; }
   h1 { font-size: 16px; font-weight: 500; margin: 0; }
   .row.root { margin-top:6px; margin-left:0; border-left:0; font-weight:500; }
   .tabs { display:flex; flex-wrap:wrap; gap:4px; margin:10px 0 4px; }
   .tabs button { font: 12px system-ui, sans-serif; color:var(--muted); background:none; border:0.5px solid transparent; border-radius:8px; padding:2px 10px; cursor:pointer; }
   .tabs button.on { color:var(--fg); border-color:var(--border); background:var(--bg); }
   #none { color:var(--muted); font-size:12px; padding-left:22px; }
-  .row { border-left: 0.5px solid var(--border); margin-left:6px; cursor: pointer; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .row { border-left: 0.5px solid var(--border); margin-left:6px; cursor: pointer; overflow-wrap: break-word; }
   .row:hover { color: var(--accent); }
   .row.sel { color: var(--accent); }
   .row.syn { cursor: default; color: var(--muted); font-family: ui-monospace, Menlo, monospace; font-size:13px; }
