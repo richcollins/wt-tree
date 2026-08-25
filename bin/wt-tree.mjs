@@ -733,6 +733,8 @@ const catOf = (n) => (n.sessionActive || n.claimantLive) ? 'active' : n.dir ? 'n
 // showing (astray claimant, port clash). Everything else — live, paused,
 // finished-awaiting-sweep, a contained loose ref — is the lifecycle working
 // as designed, however far it has decayed. Shared by the page and --json.
+// The problem strings are API: the dev-workflow worktree-cleanup skill
+// (claude-plugins ≥0.6.0) matches them verbatim — reword only in step with it.
 function probsOf(model, n) {
   const out = []
   if (n.loose && !(n.containedIn?.length)) out.push('commits reachable from no other ref — work stranded')
@@ -752,6 +754,8 @@ function probsOf(model, n) {
 // re-deriving git and session state by hand. Note containedIn is ancestry-
 // based: a rebase/cherry-pick landing still reads as stranded here; patch-id
 // equivalence (git cherry) is the consumer's own deeper test.
+// Field names are API: the dev-workflow worktree-cleanup skill (≥0.6.0)
+// depends on them verbatim — renames must move in step with that skill.
 function jsonModel(model) {
   const row = (n) => {
     const problems = probsOf(model, n)
