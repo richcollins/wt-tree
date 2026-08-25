@@ -781,7 +781,6 @@ function renderText(model) {
 // ── the page ─────────────────────────────────────────────────────────────────
 function renderHtml(model, projects) {
   const p = model.project
-  const upCount = model.wts.filter((w) => w.up).length
   const hiddenCount = loadConfig().hidden.length
   const nav = projects.map((n) => {
     const on = n.root === p.root
@@ -791,33 +790,36 @@ function renderHtml(model, projects) {
   }).join('\n')
   const nodes = []
   const rows = []
-  // Filter tab: Desktop's own split — a session is in the sidebar (active) or
-  // archived; no session metadata at all = sessionless. Scoped to this project.
-  const catOf = (n) => n.sessionArchived ? 'archived' : n.title ? 'active' : 'sessionless'
+  // Filter pill: the decay ladder — a logical worktree loses its properties in
+  // order (live session, then the dir, then the branch), so most-alive-wins
+  // partitions every row exactly once. Live session (resident or a live
+  // claimant) ⇒ active; else a dir on disk ⇒ nosession; else just a ref, local
+  // or remote ⇒ noworktree. Synthetic connectors and the root row carry no
+  // category — they're structure, never filtered.
+  const catOf = (n) => (n.sessionActive || n.claimantLive) ? 'active' : n.dir ? 'nosession' : 'noworktree'
   // A row is a LOGICAL worktree — the work item, whatever physical shape it's
   // in — so its title waterfalls: session name, else the worktree dir name,
   // else the branch (all a loose ref has left).
   const titleOf = (node) => node.title ?? (node.dir ? basename(node.dir) : node.branch)
-  const rowFor = (node, depth, extra = '') => {
+  const rowFor = (node, depth) => {
     const i = nodes.length
     nodes.push(node)
-    rows.push(`<div class="row s-${node.state}" data-i="${i}" data-cat="${catOf(node)}" style="padding-left:${22 * (depth + 1)}px">${esc(titleOf(node))}${extra}</div>`)
+    rows.push(`<div class="row s-${node.state}" data-i="${i}" data-cat="${catOf(node)}" style="padding-left:${22 * (depth + 1)}px">${esc(titleOf(node))}</div>`)
   }
   // The main checkout leads the tree as a row of its own — waterfall-titled
   // like the rest, full path in the inspector, and no data-cat so no pill ever
   // hides the tree's anchor.
   const mainNode = { ...model.main, branch: model.mainBranch, root: true, state: 'root' }
   nodes.push(mainNode)
-  rows.push(`<div class="row root" data-i="0">${esc(titleOf(mainNode))} <span class="dim2">${esc(model.mainBranch)}</span></div>`)
+  rows.push(`<div class="row root" data-i="0">${esc(titleOf(mainNode))}</div>`)
   walk(model, (kind, node, depth) => {
     if (kind === 'syn') {
-      rows.push(`<div class="row syn" data-cat="sessionless" style="padding-left:${22 * (depth + 1)}px">${esc(node)} <span class="dim2">(no worktree)</span></div>`)
+      rows.push(`<div class="row syn" style="padding-left:${22 * (depth + 1)}px">${esc(node)}</div>`)
       return
     }
-    if (kind === 'loose') { rowFor(node, depth, ` <span class="dim2">(${node.remoteOnly ? 'remote branch only' : 'branch only'})</span>`); return }
     rowFor(node, depth)
   })
-  for (const w of model.unreachable) rowFor(w, 0, ' <span class="dim2">(unreachable — cyclic record)</span>')
+  for (const w of model.unreachable) rowFor(w, 0)
   const data = nodes.map((n) => ({
     title: n.title ?? null, dir: n.dir ?? null, slug: n.dir ? basename(n.dir) : n.branch, branch: n.branch,
     parent: n.parent ?? null, mark: n.mark ?? null, db: n.db ?? null, counts: n.counts ?? null,
@@ -858,8 +860,7 @@ function renderHtml(model, projects) {
   button.hide:hover { color: var(--bad); }
   nav .foot { font-size: 11px; color: var(--muted); margin: 6px 0 0 10px; }
   .card { background: var(--card); border: 0.5px solid var(--border); border-radius: 12px; padding: 16px 20px; }
-  h1 { font-size: 16px; font-weight: 500; margin: 0; display:inline; }
-  .sub { color: var(--muted); font-size: 12px; margin-left: 10px; }
+  h1 { font-size: 16px; font-weight: 500; margin: 0; }
   .row.root { margin-top:6px; margin-left:0; border-left:0; font-weight:500; }
   .tabs { display:flex; gap:4px; margin:10px 0 4px; }
   .tabs button { font: 12px system-ui, sans-serif; color:var(--muted); background:none; border:0.5px solid transparent; border-radius:8px; padding:2px 10px; cursor:pointer; }
@@ -875,8 +876,6 @@ function renderHtml(model, projects) {
   .s-loose { color: var(--muted); font-family: ui-monospace, Menlo, monospace; font-size:13px; }
   .s-leftover { color: var(--muted); text-decoration: line-through; }
   .dim2 { color:var(--muted); font-size:12px; }
-  .legend { margin-top:12px; padding-top:10px; border-top:0.5px solid var(--border); font-size:12px; color:var(--muted); }
-  .legend b { font-weight:400; } .legend .k-normal { color:var(--fg); } .legend .k-inactive { color:var(--muted); } .legend .k-norecord { color:var(--warn); } .legend .k-merged { color:var(--ok); } .legend .k-leftover { color:var(--muted); text-decoration:line-through; }
   #insp { background: var(--card); border: 0.5px solid var(--border); border-radius: 12px; padding: 14px 20px; font-size: 13px; position: sticky; top: 24px; }
   #insp .empty { color: var(--muted); }
   #insp h2 { font-size: 14px; font-weight: 500; margin: 0 0 6px; }
@@ -898,16 +897,15 @@ function renderHtml(model, projects) {
   ${hiddenCount ? `<div class="foot">${hiddenCount} hidden — <code>wt-tree --unhide</code></div>` : ''}
 </nav>
 <div class="card">
-  <h1>${esc(p.label)}</h1><span class="sub">${model.wts.length} linked · ${upCount} server${upCount === 1 ? '' : 's'} up · refresh to update</span>
+  <h1>${esc(p.label)}</h1>
   <div class="tabs">
     <button data-tab="all">All</button>
     <button data-tab="active">Active</button>
-    <button data-tab="archived">Archived</button>
-    <button data-tab="sessionless">Sessionless</button>
+    <button data-tab="nosession">No Session</button>
+    <button data-tab="noworktree">No Worktree</button>
   </div>
   ${rows.join('\n')}
   <div id="none" style="display:none">none</div>
-  <div class="legend"><b class="k-normal">normal</b> · <b class="k-inactive">inactive claude session</b> · <b class="k-merged">merged into parent — safe to archive</b> · <b class="k-norecord">side-branch child missing wt-parent.json</b> · <b class="k-leftover">archived, worktree left behind</b> — click a row for details</div>
 </div>
 <div id="insp"><span class="empty">click a worktree for details</span></div>
 </div>
@@ -1025,7 +1023,7 @@ function show(i) {
 }
 document.querySelectorAll('.row[data-i]').forEach((el) =>
   el.addEventListener('click', () => show(el.dataset.i)))
-const counts = { all: 0, active: 0, archived: 0, sessionless: 0 }
+const counts = { all: 0, active: 0, nosession: 0, noworktree: 0 }
 document.querySelectorAll('.row[data-cat]').forEach((r) => { counts[r.dataset.cat]++; counts.all++ })
 document.querySelectorAll('.tabs button').forEach((b) => {
   b.textContent += ' ' + counts[b.dataset.tab]
