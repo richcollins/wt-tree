@@ -609,6 +609,15 @@ function collect(project) {
   const { byDir: titles, byBranch: titlesByBranch } = scanSessions()
   const live = liveSessions()
   const clashes = portCollisions()
+  // The main checkout is a logical worktree too — same session lookups, so the
+  // page can title it by the waterfall and inspect it like any row. Residency
+  // must not count sessions standing in a LINKED worktree (they're all inside
+  // the repo root).
+  const sMain = titles.get(main.dir)
+  main.title = sMain?.title
+  main.sessionAt = sMain?.at
+  main.sessionArchived = sMain?.archived
+  main.sessionActive = live.some((l) => inDir(l.cwd, main.dir) && !wts.some((w) => inDir(l.cwd, w.dir)))
   for (const wt of wts) {
     const s = titles.get(wt.dir)
     wt.title = s?.title
@@ -794,6 +803,12 @@ function renderHtml(model, projects) {
     nodes.push(node)
     rows.push(`<div class="row s-${node.state}" data-i="${i}" data-cat="${catOf(node)}" style="padding-left:${22 * (depth + 1)}px">${esc(titleOf(node))}${extra}</div>`)
   }
+  // The main checkout leads the tree as a row of its own — waterfall-titled
+  // like the rest, full path in the inspector, and no data-cat so no pill ever
+  // hides the tree's anchor.
+  const mainNode = { ...model.main, branch: model.mainBranch, root: true, state: 'root' }
+  nodes.push(mainNode)
+  rows.push(`<div class="row root" data-i="0">${esc(titleOf(mainNode))} <span class="dim2">${esc(model.mainBranch)}</span></div>`)
   walk(model, (kind, node, depth) => {
     if (kind === 'syn') {
       rows.push(`<div class="row syn" data-cat="sessionless" style="padding-left:${22 * (depth + 1)}px">${esc(node)} <span class="dim2">(no worktree)</span></div>`)
@@ -809,6 +824,7 @@ function renderHtml(model, projects) {
     up: n.up ?? false, port: n.port ?? null, ports: n.ports ?? [], portAllocated: n.portAllocated ?? false,
     portClash: n.portClash ?? [], stale: n.stale ?? false, state: n.state,
     loose: n.loose ?? false, remoteOnly: n.remoteOnly ?? false, containedIn: n.containedIn ?? null,
+    root: n.root ?? false,
     adoptedAt: n.adoptedAt ?? null, adoptedFrom: n.adoptedFrom ?? null,
     sessionAt: n.sessionAt ?? null, sessionArchived: n.sessionArchived ?? null,
     sessionActive: n.sessionActive ?? false, unreachable: model.unreachable.includes(n),
@@ -844,7 +860,7 @@ function renderHtml(model, projects) {
   .card { background: var(--card); border: 0.5px solid var(--border); border-radius: 12px; padding: 16px 20px; }
   h1 { font-size: 16px; font-weight: 500; margin: 0; display:inline; }
   .sub { color: var(--muted); font-size: 12px; margin-left: 10px; }
-  .root { margin-top:6px; font-family: ui-monospace, Menlo, monospace; font-size:13px; }
+  .row.root { margin-top:6px; margin-left:0; border-left:0; font-weight:500; }
   .tabs { display:flex; gap:4px; margin:10px 0 4px; }
   .tabs button { font: 12px system-ui, sans-serif; color:var(--muted); background:none; border:0.5px solid transparent; border-radius:8px; padding:2px 10px; cursor:pointer; }
   .tabs button.on { color:var(--fg); border-color:var(--border); background:var(--bg); }
@@ -889,7 +905,6 @@ function renderHtml(model, projects) {
     <button data-tab="archived">Archived</button>
     <button data-tab="sessionless">Sessionless</button>
   </div>
-  <div class="root">${esc(model.mainBranch)} <span class="dim2">[${esc(basename(model.main.dir))}] ${esc(p.root)}</span></div>
   ${rows.join('\n')}
   <div id="none" style="display:none">none</div>
   <div class="legend"><b class="k-normal">normal</b> · <b class="k-inactive">inactive claude session</b> · <b class="k-merged">merged into parent — safe to archive</b> · <b class="k-norecord">side-branch child missing wt-parent.json</b> · <b class="k-leftover">archived, worktree left behind</b> — click a row for details</div>
@@ -935,6 +950,17 @@ function show(i) {
   document.querySelectorAll('.row.sel').forEach((el) => el.classList.remove('sel'))
   document.querySelector('.row[data-i="' + i + '"]').classList.add('sel')
   const d = DATA[i]
+  if (d.root) {
+    const rows = [
+      ['session', d.title ? d.title + (d.sessionActive ? ' — active' : d.sessionArchived ? ' — archived' : ' — inactive') : 'none found for the main checkout'],
+      d.sessionAt ? ['last activity', fmt(d.sessionAt)] : null,
+      ['branch', '<code>' + d.branch + '</code> — default branch'],
+      ['worktree', '<code>' + d.dir + '</code> — main checkout, the project root'],
+    ].filter(Boolean)
+    insp.innerHTML = '<h2>' + (d.title ?? d.slug) + '</h2><table>' +
+      rows.map((r) => '<tr><td>' + r[0] + '</td><td>' + r[1] + '</td></tr>').join('') + '</table>'
+    return
+  }
   if (d.loose) {
     const safe = d.containedIn && d.containedIn.length
     const refs = safe ? d.containedIn.slice(0, 3).map((c) => '<code>' + c + '</code>').join(', ')
