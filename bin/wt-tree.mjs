@@ -843,7 +843,7 @@ function renderHtml(model, projects) {
             --ok:#97c459; --bad:#f09595; --warn:#fac775; --accent:#85b7eb; }
   }
   body { margin:0; padding:24px; background:var(--bg); color:var(--fg); font: 14px/2 system-ui, sans-serif; }
-  .wrap { max-width: 1360px; margin: 0 auto; display: grid; grid-template-columns: 220px minmax(0,1fr) 340px; gap: 16px; align-items: start; }
+  .wrap { max-width: 1360px; margin: 0 auto; display: grid; grid-template-columns: 220px 380px minmax(0,1fr); gap: 16px; align-items: start; }
   @media (max-width: 1080px) { .wrap { grid-template-columns: 220px minmax(0,1fr); } #insp { grid-column: 1 / -1; position: static; } }
   @media (max-width: 720px) { .wrap { grid-template-columns: minmax(0,1fr); } #insp { grid-column: auto; } }
   nav { background: var(--card); border: 0.5px solid var(--border); border-radius: 12px; padding: 10px 8px; position: sticky; top: 24px; }
