@@ -785,10 +785,14 @@ function renderHtml(model, projects) {
   // Filter tab: Desktop's own split — a session is in the sidebar (active) or
   // archived; no session metadata at all = sessionless. Scoped to this project.
   const catOf = (n) => n.sessionArchived ? 'archived' : n.title ? 'active' : 'sessionless'
+  // A row is a LOGICAL worktree — the work item, whatever physical shape it's
+  // in — so its title waterfalls: session name, else the worktree dir name,
+  // else the branch (all a loose ref has left).
+  const titleOf = (node) => node.title ?? (node.dir ? basename(node.dir) : node.branch)
   const rowFor = (node, depth, extra = '') => {
     const i = nodes.length
     nodes.push(node)
-    rows.push(`<div class="row s-${node.state}" data-i="${i}" data-cat="${catOf(node)}" style="padding-left:${22 * (depth + 1)}px">${esc(node.title ?? (node.loose ? node.branch : basename(node.dir)))}${extra}</div>`)
+    rows.push(`<div class="row s-${node.state}" data-i="${i}" data-cat="${catOf(node)}" style="padding-left:${22 * (depth + 1)}px">${esc(titleOf(node))}${extra}</div>`)
   }
   walk(model, (kind, node, depth) => {
     if (kind === 'syn') {
@@ -821,8 +825,9 @@ function renderHtml(model, projects) {
             --ok:#97c459; --bad:#f09595; --warn:#fac775; --accent:#85b7eb; }
   }
   body { margin:0; padding:24px; background:var(--bg); color:var(--fg); font: 14px/2 system-ui, sans-serif; }
-  .wrap { max-width: 1000px; margin: 0 auto; display: grid; grid-template-columns: 220px minmax(0,1fr); gap: 16px; align-items: start; }
-  @media (max-width: 720px) { .wrap { grid-template-columns: minmax(0,1fr); } }
+  .wrap { max-width: 1360px; margin: 0 auto; display: grid; grid-template-columns: 220px minmax(0,1fr) 340px; gap: 16px; align-items: start; }
+  @media (max-width: 1080px) { .wrap { grid-template-columns: 220px minmax(0,1fr); } #insp { grid-column: 1 / -1; position: static; } }
+  @media (max-width: 720px) { .wrap { grid-template-columns: minmax(0,1fr); } #insp { grid-column: auto; } }
   nav { background: var(--card); border: 0.5px solid var(--border); border-radius: 12px; padding: 10px 8px; position: sticky; top: 24px; }
   nav h2 { font: 11px/2 system-ui, sans-serif; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 0 0 4px 10px; font-weight: 500; }
   nav .r { display: flex; align-items: center; }
@@ -856,12 +861,12 @@ function renderHtml(model, projects) {
   .dim2 { color:var(--muted); font-size:12px; }
   .legend { margin-top:12px; padding-top:10px; border-top:0.5px solid var(--border); font-size:12px; color:var(--muted); }
   .legend b { font-weight:400; } .legend .k-normal { color:var(--fg); } .legend .k-inactive { color:var(--muted); } .legend .k-norecord { color:var(--warn); } .legend .k-merged { color:var(--ok); } .legend .k-leftover { color:var(--muted); text-decoration:line-through; }
-  #insp { margin: 12px 0 0; background: var(--card); border: 0.5px solid var(--border); border-radius: 12px; padding: 14px 20px; font-size: 13px; }
+  #insp { background: var(--card); border: 0.5px solid var(--border); border-radius: 12px; padding: 14px 20px; font-size: 13px; position: sticky; top: 24px; }
   #insp .empty { color: var(--muted); }
   #insp h2 { font-size: 14px; font-weight: 500; margin: 0 0 6px; }
   #insp table { border-collapse: collapse; width: 100%; }
-  #insp td { padding: 3px 0; vertical-align: top; }
-  #insp td:first-child { color: var(--muted); width: 130px; }
+  #insp td { padding: 3px 0; vertical-align: top; overflow-wrap: anywhere; }
+  #insp td:first-child { color: var(--muted); width: 92px; overflow-wrap: normal; }
   #insp code { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
   #insp a { color: var(--accent); }
   #insp .warn { color: var(--warn); }
@@ -876,10 +881,10 @@ function renderHtml(model, projects) {
   ${nav.split('\n').map((r) => `<div class="r">${r}</div>`).join('\n  ')}
   ${hiddenCount ? `<div class="foot">${hiddenCount} hidden — <code>wt-tree --unhide</code></div>` : ''}
 </nav>
-<div>
 <div class="card">
   <h1>${esc(p.label)}</h1><span class="sub">${model.wts.length} linked · ${upCount} server${upCount === 1 ? '' : 's'} up · refresh to update</span>
   <div class="tabs">
+    <button data-tab="all">All</button>
     <button data-tab="active">Active</button>
     <button data-tab="archived">Archived</button>
     <button data-tab="sessionless">Sessionless</button>
@@ -889,8 +894,7 @@ function renderHtml(model, projects) {
   <div id="none" style="display:none">none</div>
   <div class="legend"><b class="k-normal">normal</b> · <b class="k-inactive">inactive claude session</b> · <b class="k-merged">merged into parent — safe to archive</b> · <b class="k-norecord">side-branch child missing wt-parent.json</b> · <b class="k-leftover">archived, worktree left behind</b> — click a row for details</div>
 </div>
-<div id="insp"><span class="empty">click a session for details</span></div>
-</div>
+<div id="insp"><span class="empty">click a worktree for details</span></div>
 </div>
 <script>
 const DATA = ${JSON.stringify(data).replace(/</g, '\\u003c')}
@@ -995,8 +999,8 @@ function show(i) {
 }
 document.querySelectorAll('.row[data-i]').forEach((el) =>
   el.addEventListener('click', () => show(el.dataset.i)))
-const counts = { active: 0, archived: 0, sessionless: 0 }
-document.querySelectorAll('.row[data-cat]').forEach((r) => counts[r.dataset.cat]++)
+const counts = { all: 0, active: 0, archived: 0, sessionless: 0 }
+document.querySelectorAll('.row[data-cat]').forEach((r) => { counts[r.dataset.cat]++; counts.all++ })
 document.querySelectorAll('.tabs button').forEach((b) => {
   b.textContent += ' ' + counts[b.dataset.tab]
   b.addEventListener('click', () => setTab(b.dataset.tab))
@@ -1005,15 +1009,13 @@ function setTab(t) {
   document.querySelectorAll('.tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === t))
   let n = 0
   document.querySelectorAll('.row[data-cat]').forEach((r) => {
-    const show = r.dataset.cat === t
+    const show = t === 'all' || r.dataset.cat === t
     r.style.display = show ? '' : 'none'
     if (show) n++
   })
   document.getElementById('none').style.display = n ? 'none' : ''
 }
-// Land on the first tab that has anything — a project whose sessions are all
-// archived would otherwise open on an empty "Active".
-setTab(['active', 'archived', 'sessionless'].find((t) => counts[t]) ?? 'active')
+setTab('all')
 </script>`
 }
 
