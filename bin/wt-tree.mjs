@@ -20,8 +20,11 @@
 // that run one per worktree (reserved via --alloc-port, else derived from the
 // branch) and whether that server is up. A side-branch child whose commits are
 // all contained in its parent is "merged" (safe to archive), and loose claude/*
-// branch refs with no worktree (the post-archive leftover) are listed under
-// main with a guarded delete.
+// branch refs with no worktree — local, or auto-pushed remote-only copies on
+// origin (the post-archive leftovers) — are listed under main with a guarded
+// delete that sweeps the origin twin too. The claim-guard hook's owner file
+// (<gitdir>/claude-session-owner) and `git worktree lock` are read as the
+// authoritative occupancy signal where present.
 //
 // Zero config works everywhere. A repo opts in to the extras by conforming to
 // conventions — --alloc-port for its port, --adopt for lineage, a wt.pid for
@@ -163,23 +166,26 @@ function scanSessionsUncached() {
 const scanSessions = memo(scanSessionsUncached)
 
 // Live sessions: ~/.claude/sessions/<pid>.json registers each running CLI or
-// Desktop session with its cwd. Entry present + pid alive = active.
-function activeSessionDirsUncached() {
-  const active = new Set()
+// Desktop session with its cwd and sessionId. Entry present + pid alive = live.
+// Rows, not a cwd set: worktree residency needs a prefix match (a session may
+// stand in a subdir), and claim files are matched by sessionId.
+function liveSessionsUncached() {
+  const live = []
   const root = join(homedir(), '.claude', 'sessions')
-  let files; try { files = readdirSync(root) } catch { return active }
+  let files; try { files = readdirSync(root) } catch { return live }
   for (const f of files) {
     if (!f.endsWith('.json')) continue
     try {
       const j = JSON.parse(readFileSync(join(root, f), 'utf8'))
       if (!j.cwd || !j.pid) continue
       process.kill(j.pid, 0)
-      active.add(j.cwd)
+      live.push({ cwd: j.cwd, sessionId: j.sessionId ?? null })
     } catch { /* dead pid or partial write */ }
   }
-  return active
+  return live
 }
-const activeSessionDirs = memo(activeSessionDirsUncached)
+const liveSessions = memo(liveSessionsUncached)
+const inDir = (cwd, dir) => cwd === dir || cwd.startsWith(`${dir}/`)
 
 // ── project discovery ────────────────────────────────────────────────────────
 // Candidates: session originCwds ∪ dirs holding .claude/worktrees under the
@@ -543,6 +549,20 @@ function serverUp(dir) {
   try { process.kill(Number(readFileSync(pf, 'utf8').trim()), 0); return true } catch { return false }
 }
 
+// The claim-guard hook's owner file: <gitdir>/claude-session-owner, key=value
+// lines written by the session that claimed this worktree. Its session_id
+// checked against the live registry is the authoritative "is this worktree
+// still someone's?" — stronger than a cwd match, which the Desktop resume-fork
+// bug can silently re-point at the launch directory.
+function claimOf(dir) {
+  try {
+    const txt = readFileSync(join(gitAt(dir, 'rev-parse', '--absolute-git-dir'), 'claude-session-owner'), 'utf8')
+    const kv = Object.fromEntries(txt.split('\n').filter((l) => l.includes('='))
+      .map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]))
+    return kv.session_id ? { sessionId: kv.session_id, branch: kv.branch, at: kv.claimed_at } : null
+  } catch { return null }
+}
+
 // No modified tracked files (an untracked data/ is throwaway by design).
 function cleanTracked(dir) {
   try {
@@ -581,19 +601,27 @@ function collect(project) {
     if (line.startsWith('worktree ')) { cur = { dir: line.slice(9) }; entries.push(cur) }
     else if (line.startsWith('branch ')) cur.branch = line.slice(7).replace(/^refs\/heads\//, '')
     else if (line === 'detached') cur.branch = null
+    else if (line === 'locked' || line.startsWith('locked ')) cur.locked = true
   }
   const main = entries[0]
   const mainBranch = main.branch ?? 'main'
   const wts = entries.slice(1)
   const { byDir: titles, byBranch: titlesByBranch } = scanSessions()
-  const active = activeSessionDirs()
+  const live = liveSessions()
   const clashes = portCollisions()
   for (const wt of wts) {
     const s = titles.get(wt.dir)
     wt.title = s?.title
     wt.sessionAt = s?.at
     wt.sessionArchived = s?.archived
-    wt.sessionActive = active.has(wt.dir)
+    wt.sessionActive = live.some((l) => inDir(l.cwd, wt.dir))
+    // The claim-guard's owner file, checked against the live registry. A live
+    // claimant standing OUTSIDE its worktree is "astray" — usually the Desktop
+    // resume-fork bug, and it may return — so it still counts as occupancy.
+    wt.claim = claimOf(wt.dir)
+    const claimant = wt.claim?.sessionId ? live.find((l) => l.sessionId === wt.claim.sessionId) : null
+    wt.claimantLive = !!claimant
+    wt.claimantAstray = !!claimant && !inDir(claimant.cwd, wt.dir)
     const rec = recordedParent(wt.dir)
     const r = rec ?? (wt.branch ? reflogParent(git, wt.branch) : null)
     wt.parent = r?.parent ?? mainBranch
@@ -619,10 +647,16 @@ function collect(project) {
     // only where a missing record actually mis-routes the merge. A recordless
     // main fork finishes into main anyway, so it just tracks session liveness.
     const noRecordSideChild = !rec && wt.parent !== mainBranch
+    // A RECORDED child can be proven finished too — the gitdir record survives
+    // until worktree removal, so recordlessness no longer signals finish. The
+    // tiebreaker against a fresh adoption (also ahead-0, clean) is the claim:
+    // nothing to route AND the claiming session is gone ⇒ a halted cleanup.
+    const finishedRecorded = rec && wt.claim && !wt.claimantLive
+      && wt.counts?.ahead === 0 && cleanTracked(wt.dir)
     wt.state = wt.sessionArchived ? 'leftover'
-      : noRecordSideChild && wt.counts?.ahead === 0 && cleanTracked(wt.dir) ? 'merged'
+      : (noRecordSideChild && wt.counts?.ahead === 0 && cleanTracked(wt.dir)) || finishedRecorded ? 'merged'
       : noRecordSideChild ? 'norecord'
-      : (wt.sessionActive ? 'normal' : 'inactive')
+      : (wt.sessionActive || wt.claimantLive ? 'normal' : 'inactive')
   }
   const byParent = new Map()
   for (const wt of wts) {
@@ -637,16 +671,28 @@ function collect(project) {
   // post-archive leftover a finished worktree becomes (Desktop archive removes
   // the dir, the branch ref stays). Listed under main so the ref can be deleted
   // from here once nothing would be orphaned.
+  // The auto-push hook mirrors every worktree branch to origin, and a halted
+  // cleanup can strand the remote copy after the local ref is gone — so
+  // remote-only origin/claude/* refs are loose rows too, or they'd accumulate
+  // where nothing lists them.
   const parentKeys = new Set(byParent.keys())
   let looseRefs = []
   try { looseRefs = git('branch', '--list', 'claude/*', '--format=%(refname:short)').split('\n') } catch { /* unborn */ }
-  const loose = looseRefs
+  let remoteRefs = []
+  try {
+    remoteRefs = git('branch', '-r', '--list', 'origin/claude/*', '--format=%(refname:short)')
+      .split('\n').map((r) => r.replace(/^origin\//, ''))
+  } catch { /* no remote */ }
+  const localLoose = new Set(looseRefs.filter(Boolean))
+  const loose = [...new Set([...looseRefs, ...remoteRefs])]
     .filter((b) => b && !branches.has(b) && !parentKeys.has(b))
     .sort()
     .map((b) => {
+      const remoteOnly = !localLoose.has(b)
       const s = titlesByBranch.get(`${project.root}\u0000${b}`)
-      return { loose: true, branch: b, title: s?.title, sessionAt: s?.at,
-               sessionArchived: s?.archived, containedIn: containedIn(git, b), state: 'loose' }
+      return { loose: true, remoteOnly, branch: b, title: s?.title, sessionAt: s?.at,
+               sessionArchived: s?.archived,
+               containedIn: containedIn(git, remoteOnly ? `origin/${b}` : b), state: 'loose' }
     })
   const model = { project, main, mainBranch, wts, byParent, synthetic, loose, adoptHint: adoptHint(project.root) }
   // A bad record (self-parent, cycle) leaves nodes unreachable from main —
@@ -699,7 +745,7 @@ function renderText(model) {
     const tee = trail.at(-1) ? '└─' : '├─'
     if (kind === 'syn') { out.push(`${prefix}${tee} ${node} (no worktree)`); return }
     if (kind === 'loose') {
-      out.push(`${prefix}${tee} ${node.branch} (branch only${node.containedIn.length ? ' — merged, deletable' : ' — has unmerged commits'})`)
+      out.push(`${prefix}${tee} ${node.branch} (${node.remoteOnly ? 'remote branch only' : 'branch only'}${node.containedIn.length ? ' — merged, deletable' : ' — has unmerged commits'})`)
       return
     }
     const c = node.counts
@@ -749,7 +795,7 @@ function renderHtml(model, projects) {
       rows.push(`<div class="row syn" data-cat="sessionless" style="padding-left:${22 * (depth + 1)}px">${esc(node)} <span class="dim2">(no worktree)</span></div>`)
       return
     }
-    if (kind === 'loose') { rowFor(node, depth, ' <span class="dim2">(branch only)</span>'); return }
+    if (kind === 'loose') { rowFor(node, depth, ` <span class="dim2">(${node.remoteOnly ? 'remote branch only' : 'branch only'})</span>`); return }
     rowFor(node, depth)
   })
   for (const w of model.unreachable) rowFor(w, 0, ' <span class="dim2">(unreachable — cyclic record)</span>')
@@ -758,10 +804,11 @@ function renderHtml(model, projects) {
     parent: n.parent ?? null, mark: n.mark ?? null, db: n.db ?? null, counts: n.counts ?? null,
     up: n.up ?? false, port: n.port ?? null, ports: n.ports ?? [], portAllocated: n.portAllocated ?? false,
     portClash: n.portClash ?? [], stale: n.stale ?? false, state: n.state,
-    loose: n.loose ?? false, containedIn: n.containedIn ?? null,
+    loose: n.loose ?? false, remoteOnly: n.remoteOnly ?? false, containedIn: n.containedIn ?? null,
     adoptedAt: n.adoptedAt ?? null, adoptedFrom: n.adoptedFrom ?? null,
     sessionAt: n.sessionAt ?? null, sessionArchived: n.sessionArchived ?? null,
     sessionActive: n.sessionActive ?? false, unreachable: model.unreachable.includes(n),
+    claim: n.claim ?? null, claimantLive: n.claimantLive ?? false, claimantAstray: n.claimantAstray ?? false,
     mainBranch: model.mainBranch, mainDir: model.main.dir,
   }))
   return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -891,7 +938,8 @@ function show(i) {
     const rows = [
       ['session', d.title ? d.title + (d.sessionArchived ? ' — archived' : '') : 'none found for this branch'],
       d.sessionAt ? ['last activity', fmt(d.sessionAt)] : null,
-      ['branch', '<code>' + d.branch + '</code>'],
+      ['branch', '<code>' + (d.remoteOnly ? 'origin/' : '') + d.branch + '</code>'
+        + (d.remoteOnly ? ' <span class="dim2">— auto-pushed copy; the local ref is already gone</span>' : '')],
       ['worktree', 'none — already removed'],
       safe ? ['status', '<span class="ok">fully contained in ' + refs + '</span> — deleting orphans nothing '
         + '<button class="act" data-delbr="' + attr(d.branch) + '">delete branch</button>']
@@ -913,6 +961,9 @@ function show(i) {
     '<br>:' + p.port + (p.name ? ' <span class="dim2">' + attr(p.name) + '</span>' : '')).join('')
   const rows = [
     ['session', d.title ? d.title + (d.sessionActive ? ' — active' : d.sessionArchived ? ' — archived' : ' — inactive') : '<span class="warn">none found for this worktree</span>'],
+    d.claim ? ['claimed by', 'session <code>' + attr(d.claim.sessionId) + '</code>' + (d.claimantLive
+      ? (d.claimantAstray ? ' — <span class="warn">live but standing outside this worktree (resume-fork? it may return)</span>' : ' — live, resident')
+      : ' — not running')] : null,
     d.sessionAt ? ['last activity', fmt(d.sessionAt)] : null,
     ['branch', '<code>' + (d.branch ?? '(detached)') + '</code>'],
     ['worktree', '<code>' + d.dir + '</code>'],
@@ -927,10 +978,15 @@ function show(i) {
       : (d.port ? ['server', 'down (:' + d.port + (d.ports[0] && d.ports[0].name ? ' ' + attr(d.ports[0].name) : '') + ')'
         + held + extras + clash] : null),
     d.unreachable ? ['warning', '<span class="warn">unreachable: parent record forms a cycle — fix its wt-parent.json</span>'] : null,
-    d.state === 'merged' ? ['finished', '<span class="ok">merged — every commit on this branch is in the parent</span>; archive the session in Claude Desktop, then delete the branch — from its loose row here, or: '
-      + cmd('git -C ' + d.mainDir + ' branch -D ' + d.branch)] : null,
+    d.state === 'merged' ? ['finished', '<span class="ok">merged — every commit on this branch is in the parent</span>; '
+      + (d.sessionActive || d.claimantLive
+        ? 'run <code>/finish-worktree</code> in that session — it cleans up branch (local + auto-pushed remote), worktree and session in one flow. Manual backstop: '
+        : 'its session is gone — clean up manually: ')
+      + cmd('git -C ' + d.mainDir + ' worktree unlock "' + d.dir + '" ; git -C ' + d.mainDir + ' worktree remove "' + d.dir + '" ; git -C ' + d.mainDir + ' branch -D ' + d.branch)
+      + ' <span class="dim2">(any auto-pushed remote copy then shows here as a remote-only loose row)</span>'] : null,
     d.state === 'norecord' && d.branch ? ['fix', cmd(ADOPT.replace('{parent}', d.parent)) + ' in this worktree records the lineage'] : null,
-    d.state === 'leftover' ? ['fix', 'session archived but the worktree survived — ' + cmd('git worktree remove --force "' + d.dir + '"')
+    d.state === 'leftover' ? ['fix', 'session archived but the worktree survived — '
+      + cmd('git -C ' + d.mainDir + ' worktree unlock "' + d.dir + '" ; git -C ' + d.mainDir + ' worktree remove --force "' + d.dir + '"')
       + ' <button class="act" data-rm="' + d.dir + '">remove worktree</button>'
       + (d.branch ? ' <span class="warn">(branch <code>' + d.branch + '</code> still exists — check it merged first)</span>' : '')] : null,
   ].filter(Boolean)
@@ -977,23 +1033,28 @@ function knownProject(root) {
 // Every guard re-derives server-side — the browser is untrusted input:
 //   - the project is one we discovered
 //   - the dir is one of its linked worktrees, whose best session is archived
+//   - no live claimant (the claim-guard's owner file vs the live registry —
+//     an archived Desktop record can coexist with a live resume-fork)
 //   - no modified tracked files (an untracked data/ is throwaway by design)
 //   - every commit on its HEAD is reachable from some branch (nothing orphaned)
-// Then stop its per-worktree server if one runs and `git worktree remove
-// --force` (force only waves through the untracked data/ dir — the guards above
-// did the real checking).
+// Then stop its per-worktree server if one runs, clear the claim-guard's
+// `git worktree lock` (a locked worktree refuses even a single --force), and
+// `git worktree remove --force` (force only waves through the untracked data/
+// dir — the guards above did the real checking).
 function removeLeftover(root, dir) {
   const project = knownProject(root)
   if (!project) return 'unknown project'
   const wt = collect(project).wts.find((w) => w.dir === dir)
   if (!wt) return 'not a linked worktree of this project'
   if (!wt.sessionArchived) return 'refused: its session is not archived'
+  if (wt.claimantLive) return `refused: claimed by a live session (${wt.claim.sessionId})`
   const dirty = gitAt(dir, 'status', '--porcelain').split('\n').filter((l) => l && !l.startsWith('??'))
   if (dirty.length) return `refused: ${dirty.length} modified tracked file(s)`
   const orphans = gitAt(dir, 'log', '--format=%h', 'HEAD', '--not', '--branches')
   if (orphans) return `refused: HEAD has commits reachable from no branch (${orphans.split('\n').join(', ')})`
   const pf = serverPidfile(dir)
   if (pf) { try { process.kill(Number(readFileSync(pf, 'utf8').trim())) } catch { /* already dead */ } }
+  try { gitIn(project.root)('worktree', 'unlock', dir) } catch { /* not locked */ }
   gitIn(project.root)('worktree', 'remove', '--force', dir)
   collectCache.delete(project.root)
   return null
@@ -1004,15 +1065,34 @@ function removeLeftover(root, dir) {
 // loose set (no worktree, not the parent of one) and fully contained in other
 // refs, so `-D` orphans nothing. (`-d` won't do — it measures merged-ness
 // against the upstream, but a finished chip merged into a side-branch PARENT,
-// not main.)
+// not main.) The auto-push hook mirrors worktree branches to origin, so the
+// remote twin is swept too: for a remote-only row that IS the deletion (its
+// failure is the error); alongside a local delete it's best-effort — on
+// failure the row simply reappears as remote-only, keeping the debt visible.
+function deleteRemoteBranch(root, branch) {
+  // Needs the network; never let a dead one wedge the daemon.
+  try {
+    execFileSync('git', ['push', 'origin', '--delete', branch],
+      { cwd: root, stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000 })
+    return true
+  } catch { return false }
+}
+
 function deleteLooseBranch(root, branch) {
   const project = knownProject(root)
   if (!project) return 'unknown project'
   const b = collect(project).loose.find((l) => l.branch === branch)
   if (!b) return 'not a loose claude/* branch of this project'
   if (!b.containedIn.length) return 'refused: has commits reachable from no other ref'
-  gitIn(project.root)('branch', '-D', branch)
+  if (!b.remoteOnly) gitIn(project.root)('branch', '-D', branch)
+  let hasTwin = b.remoteOnly
+  if (!hasTwin) {
+    try { gitIn(project.root)('rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`); hasTwin = true }
+    catch { /* never pushed */ }
+  }
+  const remoteGone = hasTwin ? deleteRemoteBranch(project.root, branch) : true
   collectCache.delete(project.root)
+  if (b.remoteOnly && !remoteGone) return `could not delete origin/${branch} (offline, or no permission)`
   return null
 }
 

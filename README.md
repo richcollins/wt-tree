@@ -145,6 +145,15 @@ bundle is ad-hoc signed, so it's local-only and never leaves this machine.
 Tree, parents by reflog, ahead/behind, Desktop session titles, live/archived state,
 merged-branch and leftover-worktree cleanup. No config file, no opt-in.
 
+Where the `dev-workflow` plugin's claim guard runs, its per-worktree claim
+(`<gitdir>/claude-session-owner` + `git worktree lock`) is read as the authoritative
+occupancy signal: the inspector shows who claimed a worktree and whether that session is
+live (even when it stands outside the worktree — the resume-fork case), leftover removal
+clears the lock and refuses a live claimant, and a recorded worktree with nothing left to
+route whose claimant is gone shows as merged. Loose rows include **remote-only**
+`origin/claude/*` refs (stranded auto-pushed copies), and deleting a loose branch sweeps
+its origin twin too.
+
 ## Conventions a repo can follow
 
 | Convention | Gets you |
