@@ -36,6 +36,15 @@
 //                               most recently active one
 //   wt-tree --project <p>       …for a named project (path or label substring)
 //   wt-tree --all               …for every project
+//   wt-tree --json [--all]      machine-readable rows — one per logical
+//              [--project <p>]  worktree (linked worktrees, then loose
+//                               claude/* refs) with category (active/
+//                               nosession/noworktree), health verdict (ok +
+//                               problems[]), state, lineage, ahead/behind,
+//                               dirty count, containedIn, claim and session
+//                               facts. For scripts and skills (e.g.
+//                               worktree-cleanup) instead of re-deriving git
+//                               and session state by hand.
 //   wt-tree --list              projects, most recently active first
 //   wt-tree --serve [--port N]  the page (this is what the LaunchAgent runs)
 //   wt-tree --stop              stop a --serve started in the background
@@ -713,6 +722,56 @@ function collect(project) {
   return model
 }
 
+// ── the two cuts over a row ──────────────────────────────────────────────────
+// The decay ladder: a logical worktree loses its properties in order (live
+// session, then the dir, then the branch), so most-alive-wins partitions every
+// row exactly once.
+const catOf = (n) => (n.sessionActive || n.claimantLive) ? 'active' : n.dir ? 'nosession' : 'noworktree'
+// The health cut: "working as expected" vs "something is wrong". Wrong means
+// ignoring the row loses something (stranded commits, orphaned edits), a
+// record would mis-route or hide work (norecord, cycle), or a bug symptom is
+// showing (astray claimant, port clash). Everything else — live, paused,
+// finished-awaiting-sweep, a contained loose ref — is the lifecycle working
+// as designed, however far it has decayed. Shared by the page and --json.
+function probsOf(model, n) {
+  const out = []
+  if (n.loose && !(n.containedIn?.length)) out.push('commits reachable from no other ref — work stranded')
+  if (n.state === 'leftover') out.push('session archived but the worktree survived')
+  if (n.state === 'norecord') out.push('unmerged side-branch work with no wt-parent record — finish would mis-route')
+  if (n.claimantAstray) out.push('claimant is live but standing outside this worktree')
+  if (n.dirty > 0 && !n.sessionActive && !n.claimantLive) out.push(`${n.dirty} modified tracked file(s), no live session to own them`)
+  if (n.portClash?.length) out.push('port clash on ' + [...new Set(n.portClash.map((u) => ':' + u.port))].join(' '))
+  if (model.unreachable.includes(n)) out.push('unreachable — parent record forms a cycle')
+  return out
+}
+
+// ── machine-readable model (wt-tree --json) ──────────────────────────────────
+// One row per logical worktree — linked worktrees first, then loose claude/*
+// refs — carrying the same category and health verdict the page shows, so a
+// consumer (the worktree-cleanup skill, scripts) reads this instead of
+// re-deriving git and session state by hand. Note containedIn is ancestry-
+// based: a rebase/cherry-pick landing still reads as stranded here; patch-id
+// equivalence (git cherry) is the consumer's own deeper test.
+function jsonModel(model) {
+  const row = (n) => {
+    const problems = probsOf(model, n)
+    return {
+      title: n.title ?? null, branch: n.branch ?? null, dir: n.dir ?? null,
+      category: catOf(n), ok: problems.length === 0, problems,
+      state: n.state, parent: n.parent ?? null, parentRecorded: n.mark === '●',
+      aheadBehind: n.counts ?? null, dirtyTracked: n.dirty ?? null,
+      loose: n.loose ?? false, remoteOnly: n.remoteOnly ?? false,
+      containedIn: n.containedIn ?? null,
+      claimedBy: n.claim?.sessionId ?? null,
+      claimantLive: n.claimantLive ?? false, claimantAstray: n.claimantAstray ?? false,
+      sessionActive: n.sessionActive ?? false, sessionArchived: n.sessionArchived ?? null,
+      lastSessionActivity: n.sessionAt ?? null,
+    }
+  }
+  return { project: model.project.root, label: model.project.label,
+           mainBranch: model.mainBranch, rows: [...model.wts, ...model.loose].map(row) }
+}
+
 const collectCache = new Map()
 function collectCached(project) {
   const hit = collectCache.get(project.root)
@@ -791,37 +850,16 @@ function renderHtml(model, projects) {
   }).join('\n')
   const nodes = []
   const rows = []
-  // Filter pill: the decay ladder — a logical worktree loses its properties in
-  // order (live session, then the dir, then the branch), so most-alive-wins
-  // partitions every row exactly once. Live session (resident or a live
-  // claimant) ⇒ active; else a dir on disk ⇒ nosession; else just a ref, local
-  // or remote ⇒ noworktree. Synthetic connectors and the root row carry no
-  // category — they're structure, never filtered.
-  const catOf = (n) => (n.sessionActive || n.claimantLive) ? 'active' : n.dir ? 'nosession' : 'noworktree'
-  // The health cut: "working as expected" vs "something is wrong". Wrong means
-  // ignoring the row loses something (stranded commits, orphaned edits), a
-  // record would mis-route or hide work (norecord, cycle), or a bug symptom is
-  // showing (astray claimant, port clash). Everything else — live, paused,
-  // finished-awaiting-sweep, a contained loose ref — is the lifecycle working
-  // as designed, however far it has decayed.
-  const probsOf = (n) => {
-    const out = []
-    if (n.loose && !(n.containedIn?.length)) out.push('commits reachable from no other ref — work stranded')
-    if (n.state === 'leftover') out.push('session archived but the worktree survived')
-    if (n.state === 'norecord') out.push('unmerged side-branch work with no wt-parent record — finish would mis-route')
-    if (n.claimantAstray) out.push('claimant is live but standing outside this worktree')
-    if (n.dirty > 0 && !n.sessionActive && !n.claimantLive) out.push(`${n.dirty} modified tracked file(s), no live session to own them`)
-    if (n.portClash?.length) out.push('port clash on ' + [...new Set(n.portClash.map((u) => ':' + u.port))].join(' '))
-    if (model.unreachable.includes(n)) out.push('unreachable — parent record forms a cycle')
-    return out
-  }
+  // Filter pills come from catOf (decay ladder) and probsOf (health cut)
+  // above. Synthetic connectors and the root row carry no category — they're
+  // structure, never filtered.
   // A row is a LOGICAL worktree — the work item, whatever physical shape it's
   // in — so its title waterfalls: session name, else the worktree dir name,
   // else the branch (all a loose ref has left).
   const titleOf = (node) => node.title ?? (node.dir ? basename(node.dir) : node.branch)
   const rowFor = (node, depth) => {
     const i = nodes.length
-    const probs = probsOf(node)
+    const probs = probsOf(model, node)
     nodes.push(node)
     rows.push(`<div class="row s-${node.state}" data-i="${i}" data-cat="${catOf(node)}" data-ok="${probs.length ? 0 : 1}" style="padding-left:${22 * (depth + 1)}px">${probs.length ? '<span class="pmark" title="' + esc(probs.join('; ')) + '">!</span> ' : ''}${esc(titleOf(node))}</div>`)
   }
@@ -850,7 +888,7 @@ function renderHtml(model, projects) {
     sessionAt: n.sessionAt ?? null, sessionArchived: n.sessionArchived ?? null,
     sessionActive: n.sessionActive ?? false, unreachable: model.unreachable.includes(n),
     claim: n.claim ?? null, claimantLive: n.claimantLive ?? false, claimantAstray: n.claimantAstray ?? false,
-    problems: probsOf(n),
+    problems: probsOf(model, n),
     mainBranch: model.mainBranch, mainDir: model.main.dir,
   }))
   return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -1433,6 +1471,19 @@ if (flag('--help') || flag('-h')) {
   // Loopback only: this daemon runs unattended and can mutate git in any
   // discovered repo — it has no business being reachable off the machine.
   }).listen(port, '127.0.0.1', () => console.log(`wt-tree → http://localhost:${port}  (refresh re-reads git; ctrl-c or 'wt-tree --stop' to stop)`))
+} else if (flag('--json')) {
+  if (flag('--all')) {
+    const out = []
+    for (const p of discoverProjects()) {
+      try { out.push(jsonModel(collect(p))) }
+      catch (e) { out.push({ project: p.root, label: p.label, error: String(e?.message ?? e).split('\n')[0] }) }
+    }
+    console.log(JSON.stringify(out, null, 2))
+  } else {
+    const project = pickProject(val('--project'))
+    if (!project) { console.error('no projects found — register one with: wt-tree --register <path>'); process.exitCode = 1 }
+    else console.log(JSON.stringify(jsonModel(collect(project)), null, 2))
+  }
 } else if (flag('--all')) {
   const out = []
   for (const p of discoverProjects()) {
