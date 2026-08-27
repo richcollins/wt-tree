@@ -54,9 +54,12 @@ milestone here, not the first** — don't touch darksided until this tool works.
   `leftover` (session archived, worktree survived) / `loose` (claude/* branch ref with
   no worktree).
 - HTML page with Active/Archived/Sessionless tabs, a detail inspector, copy-to-clipboard
-  commands, and two mutating endpoints: `POST /remove` (guarded `git worktree remove`)
-  and `POST /delete-branch` (guarded `git branch -D`). Both re-derive every guard
-  server-side from a fresh `collect()`; the browser is untrusted.
+  commands, and two mutating endpoints: `POST /remove` (guarded plain `git worktree
+  remove` — never `--force`; a refusal surfaces the untracked files) and
+  `POST /delete-branch` (remote twin first, backup-continuity-gated, then `git branch -d`
+  with a containment-verified `-D` fallback for side-branch/merged-equivalent residuals).
+  Both re-derive every guard server-side from a fresh `collect()`; the browser is
+  untrusted.
 
 ## What is darksided-specific and must become per-project config
 

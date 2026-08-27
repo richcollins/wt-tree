@@ -1078,12 +1078,14 @@ function show(i) {
       + (d.sessionActive || d.claimantLive
         ? 'run <code>/finish-worktree</code> in that session — it cleans up branch (local + auto-pushed remote), worktree and session in one flow. Manual backstop: '
         : 'its session is gone — clean up manually: ')
-      + cmd('git -C ' + d.mainDir + ' worktree unlock "' + d.dir + '" ; git -C ' + d.mainDir + ' worktree remove "' + d.dir + '" ; git -C ' + d.mainDir + ' branch -D ' + d.branch)
-      + ' <span class="dim2">(any auto-pushed remote copy then shows here as a remote-only loose row)</span>'] : null,
+      + cmd('git -C ' + d.mainDir + ' worktree unlock "' + d.dir + '" ; git -C ' + d.mainDir + ' worktree remove "' + d.dir + '" ; git -C ' + d.mainDir + ' push origin --delete ' + d.branch + ' ; git -C ' + d.mainDir + ' branch ' + (d.parent === d.mainBranch ? '-d' : '-D') + ' ' + d.branch)
+      + ' <span class="dim2">(remote copy before the local ref — a synced upstream redirects -d’s check; skip the push-delete while ' + d.mainBranch + ' is unpushed (the copy is the only off-machine backup — it shows here as a remote-only loose row)'
+      + (d.parent === d.mainBranch ? '' : '; -D because it landed in <code>' + d.parent + '</code>, which -d can’t measure from the main checkout') + ')</span>'] : null,
     d.state === 'norecord' && d.branch ? ['fix', cmd(ADOPT.replace('{parent}', d.parent)) + ' in this worktree records the lineage'] : null,
     d.state === 'leftover' ? ['fix', 'session archived but the worktree survived — '
-      + cmd('git -C ' + d.mainDir + ' worktree unlock "' + d.dir + '" ; git -C ' + d.mainDir + ' worktree remove --force "' + d.dir + '"')
+      + cmd('git -C ' + d.mainDir + ' worktree unlock "' + d.dir + '" ; git -C ' + d.mainDir + ' worktree remove "' + d.dir + '"')
       + ' <button class="act" data-rm="' + d.dir + '">remove worktree</button>'
+      + ' <span class="dim2">(plain remove — a refusal means untracked non-ignored files: inspect, never --force)</span>'
       + (d.branch ? ' <span class="warn">(branch <code>' + d.branch + '</code> still exists — check it merged first)</span>' : '')] : null,
   ].filter(Boolean)
   insp.innerHTML = '<h2>' + (d.title ?? d.slug) + '</h2><table>' +
@@ -1132,12 +1134,14 @@ function knownProject(root) {
 //   - the dir is one of its linked worktrees, whose best session is archived
 //   - no live claimant (the claim-guard's owner file vs the live registry —
 //     an archived Desktop record can coexist with a live resume-fork)
-//   - no modified tracked files (an untracked data/ is throwaway by design)
+//   - no modified tracked files
 //   - every commit on its HEAD is reachable from some branch (nothing orphaned)
 // Then stop its per-worktree server if one runs, clear the claim-guard's
-// `git worktree lock` (a locked worktree refuses even a single --force), and
-// `git worktree remove --force` (force only waves through the untracked data/
-// dir — the guards above did the real checking).
+// `git worktree lock` (a locked worktree refuses removal), and PLAIN
+// `git worktree remove` — never --force. Gitignored files (data/, node_modules)
+// don't block a plain remove; only non-ignored untracked files do, and those
+// are exactly what a human should look at before they're destroyed, so a
+// refusal is surfaced with the file list instead of forced past.
 function removeLeftover(root, dir) {
   const project = knownProject(root)
   if (!project) return 'unknown project'
@@ -1152,7 +1156,12 @@ function removeLeftover(root, dir) {
   const pf = serverPidfile(dir)
   if (pf) { try { process.kill(Number(readFileSync(pf, 'utf8').trim())) } catch { /* already dead */ } }
   try { gitIn(project.root)('worktree', 'unlock', dir) } catch { /* not locked */ }
-  gitIn(project.root)('worktree', 'remove', '--force', dir)
+  try { gitIn(project.root)('worktree', 'remove', dir) } catch {
+    const stray = gitAt(dir, 'status', '--porcelain').split('\n')
+      .filter((l) => l.startsWith('??')).map((l) => l.slice(3))
+    return `refused: ${stray.length} untracked non-ignored file(s) — inspect before removal: `
+      + stray.slice(0, 5).join(', ') + (stray.length > 5 ? ', …' : '')
+  }
   collectCache.delete(project.root)
   return null
 }
@@ -1160,12 +1169,18 @@ function removeLeftover(root, dir) {
 // POST /delete-branch {project, branch}: delete a loose claude/* branch ref.
 // Guards re-derive server-side: the branch must be in that project's current
 // loose set (no worktree, not the parent of one) and fully contained in other
-// refs, so `-D` orphans nothing. (`-d` won't do — it measures merged-ness
-// against the upstream, but a finished chip merged into a side-branch PARENT,
-// not main.) The auto-push hook mirrors worktree branches to origin, so the
-// remote twin is swept too: for a remote-only row that IS the deletion (its
-// failure is the error); alongside a local delete it's best-effort — on
-// failure the row simply reappears as remote-only, keeping the debt visible.
+// refs, so deleting orphans nothing. Plain-deletes doctrine:
+//   - Remote twin goes FIRST — a synced upstream redirects `-d`'s check to the
+//     origin mirror (passing unmerged branches, refusing safe ones); with the
+//     twin/upstream gone, `-d` measures this checkout's HEAD.
+//   - Backup continuity: the twin is deleted only when origin/<mainBranch>
+//     also holds the commits — otherwise it's the only off-machine backup
+//     (push main first); a local row then keeps its twin (upstream unset) and
+//     reappears remote-only, keeping the debt visible.
+//   - Local delete tries `-d`; the fallback `-D` covers the two residuals a
+//     containment-verified card can't express to `-d` (side-branch-only
+//     containment, rebased/squashed merged-equivalents) — the non-empty
+//     containedIn guard above is what makes that fallback safe.
 function deleteRemoteBranch(root, branch) {
   // Needs the network; never let a dead one wedge the daemon.
   try {
@@ -1178,16 +1193,34 @@ function deleteRemoteBranch(root, branch) {
 function deleteLooseBranch(root, branch) {
   const project = knownProject(root)
   if (!project) return 'unknown project'
-  const b = collect(project).loose.find((l) => l.branch === branch)
+  const model = collect(project)
+  const b = model.loose.find((l) => l.branch === branch)
   if (!b) return 'not a loose claude/* branch of this project'
   if (!b.containedIn.length) return 'refused: has commits reachable from no other ref'
-  if (!b.remoteOnly) gitIn(project.root)('branch', '-D', branch)
+  const ref = b.remoteOnly ? `origin/${branch}` : branch
+  let originHasIt = false
+  try {
+    gitIn(project.root)('merge-base', '--is-ancestor', ref, `refs/remotes/origin/${model.mainBranch}`)
+    originHasIt = true
+  } catch { /* no origin/<main>, or it doesn't contain the commits */ }
+  if (b.remoteOnly && !originHasIt)
+    return `refused: origin/${branch} is the only origin ref holding these commits — push ${model.mainBranch} first`
   let hasTwin = b.remoteOnly
   if (!hasTwin) {
     try { gitIn(project.root)('rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`); hasTwin = true }
     catch { /* never pushed */ }
   }
-  const remoteGone = hasTwin ? deleteRemoteBranch(project.root, branch) : true
+  let remoteGone = true
+  if (hasTwin) {
+    remoteGone = originHasIt ? deleteRemoteBranch(project.root, branch) : false
+    if (!remoteGone && !b.remoteOnly) {
+      try { gitIn(project.root)('branch', '--unset-upstream', branch) } catch { /* no upstream */ }
+    }
+  }
+  if (!b.remoteOnly) {
+    try { gitIn(project.root)('branch', '-d', branch) }
+    catch { gitIn(project.root)('branch', '-D', branch) }
+  }
   collectCache.delete(project.root)
   if (b.remoteOnly && !remoteGone) return `could not delete origin/${branch} (offline, or no permission)`
   return null
