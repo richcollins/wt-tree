@@ -46,9 +46,10 @@ command -v wt-tree >/dev/null || echo "note: $(dirname "$LINK") is not on PATH" 
 
 NODE="$(command -v node || true)"
 [[ -x "$NODE" ]] || { echo "no node on PATH" >&2; exit 1; }
-# A Homebrew symlink resolves fine, but launchd gets the real path so an
-# upgrade of the symlink target can't leave the agent pointing at nothing.
-NODE="$(readlink -f "$NODE" 2>/dev/null || echo "$NODE")"
+# Keep the Homebrew symlink, not its versioned Cellar target: `brew upgrade`
+# re-points the symlink and cleans up the old Cellar dir, so a resolved path
+# would pin the agent to an unpatched node (or to nothing). A kickstart after
+# the upgrade picks up the new version.
 
 mkdir -p "$(dirname "$TARGET")" "$(dirname "$LOG")"
 sed -e "s|@NODE@|$NODE|g" \
