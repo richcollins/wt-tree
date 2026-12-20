@@ -1076,7 +1076,7 @@ function show(i) {
     d.unreachable ? ['warning', '<span class="warn">unreachable: parent record forms a cycle — fix its wt-parent.json</span>'] : null,
     d.state === 'merged' ? ['finished', '<span class="ok">merged — every commit on this branch is in the parent</span>; '
       + (d.sessionActive || d.claimantLive
-        ? 'run <code>/finish-worktree</code> in that session — it cleans up branch (local + auto-pushed remote), worktree and session in one flow. Manual backstop: '
+        ? 'run <code>/finish-session</code> in that session — it cleans up branch (local + auto-pushed remote), worktree and session in one flow. Manual backstop: '
         : 'its session is gone — clean up manually: ')
       + cmd('git -C ' + d.mainDir + ' worktree unlock "' + d.dir + '" ; git -C ' + d.mainDir + ' worktree remove "' + d.dir + '" ; git -C ' + d.mainDir + ' push origin --delete ' + d.branch + ' ; git -C ' + d.mainDir + ' branch ' + (d.parent === d.mainBranch ? '-d' : '-D') + ' ' + d.branch)
       + ' <span class="dim2">(remote copy before the local ref — a synced upstream redirects -d’s check; skip the push-delete while ' + d.mainBranch + ' is unpushed (the copy is the only off-machine backup — it shows here as a remote-only loose row)'
@@ -1300,7 +1300,7 @@ function defaultBranch(dir) {
 //      own commits refuses and lists them. Re-running is safe: HEAD ⊆ parent ⇒
 //      the reset is a no-op. Parent = default ⇒ record only.
 //   3. record: <gitdir>/wt-parent.json — untracked, dies with the worktree, and
-//      the first place wt-tree, finish-worktree and watch-main.sh look. Schema:
+//      the first place wt-tree, finish-session and watch-main.sh look. Schema:
 //        { parent, branch, adoptedFrom: <parent sha>, adoptedAt: <ISO UTC>,
 //          dbSource?: <only when the seed hook ran> }
 //      Written before the hook, so lineage lands even if seeding fails.
@@ -1350,7 +1350,7 @@ function adopt(parent, db) {
   const file = join(gitDir, 'wt-parent.json')
   const rec = { parent, branch, adoptedFrom: psha, adoptedAt: new Date().toISOString() }
   writeFileSync(file, `${JSON.stringify(rec, null, 2)}\n`)
-  console.log(`lineage recorded: ${file} (finish-worktree merges back into '${parent}')`)
+  console.log(`lineage recorded: ${file} (finish-session merges back into '${parent}')`)
 
   const hook = join(top, '.claude', 'wt-hooks', 'adopt-seed')
   if (existsSync(hook)) {

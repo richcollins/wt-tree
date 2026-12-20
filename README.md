@@ -47,7 +47,7 @@ repo gets it):
    worktree, and the first place the viewer looks (`.claude/wt-parent.json` and
    `data/wt-parent.json` are read as fallbacks). It's written before the seed hook runs, so
    lineage lands even when seeding fails. **The schema is a contract**: the user-wide
-   `finish-worktree` skill (merge target) and `~/.claude-code/hooks/watch-main.sh` (the
+   `finish-session` skill (merge target) and `~/.claude-code/hooks/watch-main.sh` (the
    ancestor chain it watches for advances) both consume it.
 
    ```json
